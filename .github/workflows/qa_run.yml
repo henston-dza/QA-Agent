@@ -1,0 +1,45 @@
+name: Autonomous QA Regression Run
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  deployment_status:
+
+jobs:
+  qa_run:
+    if: github.event_name != 'deployment_status' || github.event.deployment_status.state == 'success'
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Install Dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e .[full]
+        python -m playwright install chromium
+
+    - name: Run unit tests
+      run: python tests/test_agent.py
+
+    - name: Run Autonomous QA Agent
+      env:
+        OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      run: |
+        # Create a sample request file
+        echo '{"url": "https://example.test", "application_name": "Web Application Smoke Run", "environment": "QA", "security_authorized": true, "allow_active_security_probes": false}' > request.json
+        qa-agent run request.json --output artifacts
+
+    - name: Upload QA Run Artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: qa-agent-reports
+        path: artifacts/

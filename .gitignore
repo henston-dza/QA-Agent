@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage
+htmlcov/
+artifacts/
+baseline/
+.env
+qa_agent_runs.sqlite
+request.json
+.pnpm-store/
+frontend/node_modules/

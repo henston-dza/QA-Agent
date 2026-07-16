@@ -1,0 +1,621 @@
+"""Bounded browser discovery with telemetry, dark-mode, parallel execution, and locator fallbacks."""
+from __future__ import annotations
+
+import random
+import re
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Protocol
+from urllib.parse import urldefrag, urljoin
+
+from .models import PageSnapshot, RunRequest
+from .performance import (
+    extract_resource_metrics,
+    finish_cpu_measurement,
+    get_cls,
+    get_tti,
+    start_cpu_measurement,
+)
+from .safety import canonical_url, same_origin
+from .self_healing import LocatorHealer, LocatorHint
+
+
+class BrowserUnavailable(RuntimeError):
+    pass
+
+
+class Browser(Protocol):
+    def explore(self, request: RunRequest, evidence_dir: Path) -> list[PageSnapshot]: ...
+
+
+# ---------------------------------------------------------------------------
+# Injected init script — LCP, TTI (long-task), CLS observers
+# ---------------------------------------------------------------------------
+_INIT_SCRIPT = (
+    "new PerformanceObserver(list=>{" 
+    "const e=list.getEntries();window.__qa_lcp=e[e.length-1]?.startTime||window.__qa_lcp||0;"
+    "}).observe({type:'largest-contentful-paint',buffered:true});"
+    "window.__qa_tti=0;window.__qa_cls=0;"
+    "try{new PerformanceObserver(list=>{" 
+    "list.getEntries().forEach(entry=>{" 
+    "const end=entry.startTime+entry.duration;"
+    "if(end>window.__qa_tti)window.__qa_tti=end;"
+    "});}).observe({type:'longtask',buffered:true});}catch(e){}"
+    "try{new PerformanceObserver(list=>{" 
+    "list.getEntries().forEach(entry=>{" 
+    "if(!entry.hadRecentInput)window.__qa_cls=(window.__qa_cls||0)+entry.value;"
+    "});}).observe({type:'layout-shift',buffered:true});}catch(e){}"
+)
+
+# ---------------------------------------------------------------------------
+# DOM evaluation expression — returns one large object per page visit
+# ---------------------------------------------------------------------------
+_DOM_EVAL = """() => {
+    const _escape = id => { try { return CSS.escape(id); } catch(e){ return id; } };
+    return {
+        title: document.title,
+        links: [...document.links].map(a => a.href).filter(Boolean),
+        forms: document.forms.length,
+        buttons: document.querySelectorAll('button, input[type=submit], [role=button]').length,
+        inputs: [...document.querySelectorAll('input, textarea, select')].map(e => ({
+            name: e.name||'', id: e.id||'', type: e.type||e.tagName.toLowerCase(),
+            label: (document.querySelector('label[for="'+_escape(e.id)+'"]')?.innerText||'').trim(),
+            required: e.required ? 'true' : 'false'
+        })),
+        images: [...document.images].map(i => ({src: i.currentSrc||i.src||'', alt: i.alt||''})),
+        headings: [...document.querySelectorAll('h1,h2,h3')].map(h => h.innerText.trim()).filter(Boolean),
+        main: Boolean(document.querySelector('main,[role=main]')),
+        language: document.documentElement.lang || '',
+        metrics: (performance.getEntriesByType('navigation')[0] ? {
+            load: performance.getEntriesByType('navigation')[0].loadEventEnd,
+            dom:  performance.getEntriesByType('navigation')[0].domContentLoadedEventEnd,
+            response: performance.getEntriesByType('navigation')[0].responseEnd
+        } : {}),
+        paints: performance.getEntriesByType('paint').map(x => ({name:x.name, start:x.startTime})),
+        lcp: window.__qa_lcp || 0,
+        resources: performance.getEntriesByType('resource').map(x => x.name),
+        memory: performance.memory ? performance.memory.usedJSHeapSize : 0,
+        invalid: [...document.querySelectorAll('input,textarea,select')]
+                  .filter(e => !e.checkValidity()).map(e => e.name||e.id||e.type),
+        navLinks: [...document.querySelectorAll(
+            'nav a,[role=navigation] a,header nav a,.navbar a,.nav-menu a'
+        )].map(a => a.href).filter(Boolean),
+        fileInputs: [...document.querySelectorAll('input[type="file"]')].map(f => ({
+            name: f.name||f.id||'', accept: f.accept||'',
+            multiple: f.multiple ? 'true' : 'false'
+        })),
+        formsDetail: [...document.forms].map(f => ({
+            action: f.action||'', method: (f.method||'get').toLowerCase(),
+            has_csrf_token: [...f.querySelectorAll('input[type="hidden"]')].some(i =>
+                ['csrf','_token','authenticity_token','_csrf_token','token','nonce']
+                    .some(t => i.name.toLowerCase().includes(t)||(i.id&&i.id.toLowerCase().includes(t)))
+            ),
+            input_count: f.querySelectorAll('input:not([type="hidden"]),textarea,select').length,
+            has_submit: Boolean(f.querySelector('button[type="submit"],input[type="submit"]'))
+        })),
+        overlaps: (function() {
+            const els = [...document.querySelectorAll(
+                'button,a,input,select,textarea,[role="button"],[role="link"]'
+            )].filter(el => {
+                const s = window.getComputedStyle(el);
+                return s.display!=='none' && s.visibility!=='hidden' && el.offsetParent!==null;
+            });
+            const rects = els.map(el => ({
+                tag: el.tagName + (el.id ? '#'+el.id : ''),
+                r: el.getBoundingClientRect()
+            }));
+            const overlaps = [];
+            for (let i=0; i<rects.length && overlaps.length<8; i++) {
+                for (let j=i+1; j<rects.length && overlaps.length<8; j++) {
+                    const a=rects[i].r, b=rects[j].r;
+                    if (a.right>b.left&&a.left<b.right&&a.bottom>b.top&&a.top<b.bottom
+                        &&a.width>0&&a.height>0&&b.width>0&&b.height>0) {
+                        overlaps.push({a: rects[i].tag, b: rects[j].tag});
+                    }
+                }
+            }
+            return overlaps;
+        })()
+    };
+}"""
+
+
+
+class PlaywrightBrowser:
+    """Bounded browser discovery with telemetry, recording, and locator fallbacks."""
+
+    def explore(self, request: RunRequest, evidence_dir: Path) -> list[PageSnapshot]:
+        try:
+            try:
+                from playwright.sync_api import sync_playwright as _check  # noqa: F401
+            except ImportError as exc:
+                raise BrowserUnavailable(
+                    "Playwright not installed. Run: python -m pip install -e '.[browser]' "
+                    "and python -m playwright install chromium"
+                ) from exc
+
+            evidence_dir.mkdir(parents=True, exist_ok=True)
+            self.flow_graph: list[list[str]] = []
+            snapshots: list[PageSnapshot] = []
+
+            if request.parallel_browsers and len(request.browser_names) > 1:
+                merged_fg: list[list[str]] = []
+                with ThreadPoolExecutor(max_workers=len(request.browser_names)) as pool:
+                    futures = {
+                        pool.submit(self._run_browser, name, request, evidence_dir): name
+                        for name in request.browser_names
+                    }
+                    for fut in as_completed(futures):
+                        try:
+                            snaps, fg = fut.result()
+                            snapshots.extend(snaps)
+                            merged_fg.extend(fg)
+                        except Exception:
+                            pass
+                self.flow_graph = merged_fg
+            else:
+                for browser_name in request.browser_names:
+                    snaps, fg = self._run_browser(browser_name, request, evidence_dir)
+                    snapshots.extend(snaps)
+                    self.flow_graph.extend(fg)
+
+            if not snapshots:
+                raise BrowserUnavailable(
+                    "No requested Playwright browser was available or the target URL could not be reached. "
+                    "Use chromium, firefox, or webkit."
+                )
+            return snapshots
+        except BrowserUnavailable:
+            raise
+        except Exception as exc:
+            raise BrowserUnavailable(str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # Per-browser runner (thread-safe: each call creates its own sync_playwright)
+    # ------------------------------------------------------------------
+
+    def _run_browser(
+        self,
+        browser_name: str,
+        request: RunRequest,
+        evidence_dir: Path,
+    ) -> tuple[list[PageSnapshot], list[list[str]]]:
+        try:
+            from playwright.sync_api import TimeoutError as PwTimeout, sync_playwright
+        except ImportError:
+            return [], []
+
+        with sync_playwright() as playwright:
+            browser_type = getattr(playwright, browser_name, None)
+            if browser_type is None:
+                return [], []
+            try:
+                browser = browser_type.launch(headless=request.headless)
+            except Exception:
+                return [], []
+            ctx_opts: dict = {}
+            if request.mobile_emulation:
+                ctx_opts.update(
+                    {"viewport": {"width": 390, "height": 844}, "is_mobile": True, "has_touch": True}
+                )
+            else:
+                ctx_opts["viewport"] = {"width": 1440, "height": 900}
+            if request.capture_har:
+                ctx_opts["record_har_path"] = str(evidence_dir / f"{browser_name}.har")
+            if request.capture_video:
+                ctx_opts["record_video_dir"] = str(evidence_dir / "videos")
+
+            ctx = browser.new_context(**ctx_opts)
+            page = ctx.new_page()
+            page.on("dialog", lambda d: d.dismiss())
+
+            console_errors: list[str] = []
+            failed_requests: list[str] = []
+            observed_apis: set[str] = set()
+            page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+            page.on("requestfailed", lambda r: failed_requests.append(f"{r.url}: {r.failure or 'failed'}"))
+            page.on(
+                "response",
+                lambda r: observed_apis.add(r.url)
+                if self._looks_like_api(r.url, r.headers.get("content-type", ""))
+                else None,
+            )
+            page.add_init_script(_INIT_SCRIPT)
+
+            try:
+                self._login_if_requested(page, request, PwTimeout)
+                snaps, fg = self._crawl(
+                    page, request, evidence_dir, browser_name,
+                    console_errors, failed_requests, observed_apis,
+                )
+            except BrowserUnavailable:
+                return [], []
+            except Exception:
+                return [], []
+            finally:
+                ctx.close()
+                # Playwright finalises recordings when the context closes. Capture the
+                # persisted path after close so reports never point at incomplete video.
+                if request.capture_video:
+                    for snap in snaps if 'snaps' in locals() else []:
+                        try:
+                            if snap.video_path is None and page.video:
+                                snap.video_path = str(page.video.path())
+                        except Exception:
+                            continue
+                browser.close()
+
+            # Optional dark-mode pass (separate context)
+            if request.dark_mode_testing and snaps:
+                self._add_dark_screenshots(playwright, browser_name, request, evidence_dir, snaps)
+
+            return snaps, fg
+
+    # ------------------------------------------------------------------
+    # Dark-mode screenshot pass
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _add_dark_screenshots(
+        playwright,
+        browser_name: str,
+        request: RunRequest,
+        evidence_dir: Path,
+        snaps: list[PageSnapshot],
+    ) -> None:
+        try:
+            bt = getattr(playwright, browser_name, None)
+            if bt is None:
+                return
+            browser = bt.launch(headless=request.headless)
+            dark_ctx = browser.new_context(
+                viewport={"width": 1440, "height": 900},
+                color_scheme="dark",
+            )
+            dark_page = dark_ctx.new_page()
+            for idx, snap in enumerate(snaps, start=1):
+                try:
+                    dark_page.goto(snap.url, wait_until="domcontentloaded", timeout=10000)
+                    dark_page.wait_for_timeout(200)
+                    dark_ss = str(evidence_dir / f"{browser_name}-dark-{idx}.png")
+                    dark_page.screenshot(path=dark_ss, full_page=True)
+                    snap.dark_screenshot = dark_ss
+                except Exception:
+                    pass
+            dark_ctx.close()
+            browser.close()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Login
+    # ------------------------------------------------------------------
+
+    def _login_if_requested(self, page, request: RunRequest, timeout_error) -> None:
+        if not (request.credentials.username and request.credentials.password):
+            return
+        try:
+            page.goto(request.url, wait_until="domcontentloaded")
+            self._fill_with_fallback(
+                page, request.credentials.username_selector, request.credentials.username,
+                [
+                    'input[type="email"]', 'input[name*="user" i]', 'input[name*="email" i]',
+                    'input[autocomplete="username"]', 'input[id*="user" i]', 'input[id*="email" i]',
+                    'input[placeholder*="email" i]', 'input[placeholder*="user" i]',
+                ],
+            )
+            password_locator = self._fill_with_fallback(
+                page, request.credentials.password_selector, request.credentials.password,
+                ['input[type="password"]'],
+            )
+            self._submit_login_form(page, password_locator, request.credentials.submit_selector)
+            page.wait_for_load_state("domcontentloaded", timeout=10000)
+        except Exception:
+            # A site may have a multi-step or SSO login that cannot be inferred safely.
+            # Continue the permitted crawl rather than labelling valid credentials as a browser failure.
+            return
+
+    @staticmethod
+    def _fill_with_fallback(page, selector: str, value: str, fallbacks: list[str]):
+        hint = LocatorHint(
+            selector,
+            name="username" if "user" in selector or "email" in selector else "password",
+        )
+        locator = LocatorHealer().locate(page, hint)
+        if locator:
+            locator.fill(value)
+            return locator
+        for candidate in fallbacks:
+            loc = page.locator(candidate).first
+            if loc.count():
+                loc.fill(value)
+                return loc
+        raise BrowserUnavailable(
+            f"Could not locate login control using selector or fallbacks: {selector}"
+        )
+
+    @staticmethod
+    def _submit_login_form(page, password_locator, configured_selector: str) -> None:
+        """Submit the form that owns the password field before using page-wide fallbacks."""
+        form = password_locator.locator("xpath=ancestor::form[1]")
+        submit_candidates = [
+            f"{configured_selector}",
+            'button[type="submit"]', 'input[type="submit"]',
+            'button:not([type])', 'button[type="button"]',
+        ]
+        for scope in (form, page):
+            try:
+                if scope is form and not form.count():
+                    continue
+                for selector in submit_candidates:
+                    button = scope.locator(selector).first
+                    if button.count() and button.is_visible():
+                        button.click(timeout=5000)
+                        return
+            except Exception:
+                continue
+        for label in (re.compile(r"sign\s*in", re.I), re.compile(r"log\s*in", re.I), re.compile(r"login", re.I)):
+            button = page.get_by_role("button", name=label).first
+            if button.count() and button.is_visible():
+                button.click(timeout=5000)
+                return
+        password_locator.press("Enter")
+
+    # ------------------------------------------------------------------
+    # BFS crawl
+    # ------------------------------------------------------------------
+
+    def _crawl(
+        self,
+        page,
+        request: RunRequest,
+        evidence_dir: Path,
+        browser_name: str,
+        console_errors: list[str],
+        failed_requests: list[str],
+        observed_apis: set[str],
+    ) -> tuple[list[PageSnapshot], list[list[str]]]:
+        visited: set[str] = set()
+        flow_graph: list[list[str]] = []
+        queue: deque[tuple[str, str | None, int]] = deque([(request.url, None, 0)])
+        if (
+            request.security_authorized
+            and request.allow_active_security_probes
+            and request.security_probe_paths
+        ):
+            for path in request.security_probe_paths:
+                queue.append((urljoin(request.url, path), request.url, 0))
+        snapshots: list[PageSnapshot] = []
+
+        while queue and len(snapshots) < request.max_pages:
+            url, parent_url, depth = queue.popleft()
+            url = canonical_url(urldefrag(url).url)
+            if url in visited or not same_origin(url, request.url):
+                continue
+            visited.add(url)
+            if parent_url:
+                parent_url = canonical_url(parent_url)
+                if parent_url != url:
+                    flow_graph.append([parent_url, url])
+
+            cpu_proc = start_cpu_measurement()
+            response = page.goto(url, wait_until="domcontentloaded")
+            page.wait_for_timeout(150)
+            cpu_pct = finish_cpu_measurement(cpu_proc)
+
+            # Security: directory listing / sensitive file probe
+            is_probe = (
+                any(url.endswith(p.lstrip("/")) for p in request.security_probe_paths)
+                if request.security_probe_paths
+                else False
+            )
+            if is_probe and response and response.status == 200:
+                content = page.content().lower()
+                if "index of /" in content or "parent directory" in content:
+                    console_errors.append(
+                        f"SECURITY_VULN_DIR_LISTING: Directory listing on probed path: {url}"
+                    )
+                elif any(k in url.lower() for k in [".env", ".git", "config"]):
+                    console_errors.append(
+                        f"SECURITY_VULN_DIR_LISTING: Sensitive file exposed: {url}"
+                    )
+
+            # Active security probes (SQLi, XSS)
+            if request.security_authorized and request.allow_active_security_probes:
+                self._active_security_probe(page, url, console_errors)
+
+            # Exploratory: negative / boundary inputs
+            self._negative_input_test(page)
+
+            # Exploratory: mutation (button clicks)
+            if request.allow_mutations:
+                self._mutation_test(page)
+
+            # Exploratory: back/forward, reload, new tab
+            if random.random() < 0.25:
+                try:
+                    page.go_back(wait_until="domcontentloaded")
+                    page.wait_for_timeout(100)
+                    page.go_forward(wait_until="domcontentloaded")
+                    page.wait_for_timeout(100)
+                except Exception:
+                    pass
+            if random.random() < 0.20:
+                try:
+                    page.reload(wait_until="domcontentloaded")
+                    page.wait_for_timeout(100)
+                except Exception:
+                    pass
+            if random.random() < 0.15:
+                try:
+                    tab = page.context.new_page()
+                    tab.goto(url, wait_until="domcontentloaded")
+                    tab.wait_for_timeout(100)
+                    tab.close()
+                except Exception:
+                    pass
+
+            # Collect DOM data
+            dom = page.evaluate(_DOM_EVAL)
+            tti_val = get_tti(page)
+            cls_val = get_cls(page)
+            _slow_resources, slow_count = extract_resource_metrics(page)
+
+            metrics: dict[str, float] = {
+                "load_ms": float(dom["metrics"].get("load", 0)),
+                "dom_content_loaded_ms": float(dom["metrics"].get("dom", 0)),
+                "response_ms": float(dom["metrics"].get("response", 0)),
+                "lcp_ms": float(dom["lcp"] or 0),
+                "js_heap_bytes": float(dom["memory"] or 0),
+                "resource_count": float(len(dom["resources"])),
+                "tti_ms": tti_val,
+                "cls_score": cls_val,
+                "cpu_percent": cpu_pct,
+                "slow_resource_count": slow_count,
+            }
+            for paint in dom["paints"]:
+                if paint["name"] == "first-contentful-paint":
+                    metrics["fcp_ms"] = float(paint["start"])
+
+            screenshot = evidence_dir / f"{browser_name}-page-{len(snapshots) + 1}.png"
+            page.screenshot(path=str(screenshot), full_page=True)
+            axe = self._axe(page, request.axe_script_path)
+            resource_apis = [
+                item for item in dom["resources"] if self._looks_like_api(item, "")
+            ]
+            video_path: str | None = None
+            if request.capture_video:
+                try:
+                    video_path = page.video.path()
+                except Exception:
+                    pass
+
+            snap = PageSnapshot(
+                url,
+                dom["title"],
+                response.status if response else None,
+                dom["links"],
+                dom["forms"],
+                dom["buttons"],
+                dom["inputs"],
+                dom["images"],
+                dom["headings"],
+                dom["main"],
+                dom["language"],
+                metrics,
+                str(screenshot),
+                dict(response.headers) if response else {},
+                browser_name,
+                sorted(observed_apis.union(resource_apis)),
+                list(console_errors),
+                list(failed_requests),
+                axe,
+                video_path,
+                str(evidence_dir / f"{browser_name}.har") if request.capture_har else None,
+                None,  # dark_screenshot – filled in _add_dark_screenshots
+                dom.get("navLinks", []),
+                dom.get("overlaps", []) if request.detect_overlaps else [],
+                dom.get("fileInputs", []),
+                dom.get("formsDetail", []),
+            )
+            snapshots.append(snap)
+
+            if depth < request.max_depth:
+                queue.extend(
+                    (urljoin(url, link), url, depth + 1)
+                    for link in dom["links"]
+                    if same_origin(urljoin(url, link), request.url)
+                )
+        return snapshots, flow_graph
+
+    # ------------------------------------------------------------------
+    # Security probes
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _active_security_probe(page, url: str, console_errors: list[str]) -> None:
+        try:
+            inputs = page.locator('input:not([type="hidden"]), textarea')
+            count = inputs.count()
+            for i in range(min(count, 5)):
+                inp = inputs.nth(i)
+                if not (inp.is_visible() and inp.is_enabled()):
+                    continue
+                # SQL injection
+                sqli = "' OR '1'='1"
+                inp.fill(sqli)
+                page.wait_for_timeout(100)
+                content = page.content().lower()
+                for sig in ["sql syntax", "mysql_fetch", "sqlite3",
+                            "postgresql query failed", "ora-00933", "unclosed quotation mark",
+                            "sql server"]:
+                    if sig in content:
+                        console_errors.append(
+                            f"SECURITY_VULN_SQLI: SQL Injection on input with payload "
+                            f"'{sqli}'. Matched DB error signature: {sig}"
+                        )
+                        break
+                # XSS
+                xss = "<script>console.warn('QA_XSS')</script>"
+                inp.fill(xss)
+                page.wait_for_timeout(100)
+                if xss in page.content():
+                    console_errors.append(
+                        f"SECURITY_VULN_XSS: Reflected XSS with payload '{xss}'"
+                    )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _negative_input_test(page) -> None:
+        try:
+            inputs = page.locator('input:not([type="hidden"]), textarea, select')
+            for i in range(min(inputs.count(), 5)):
+                inp = inputs.nth(i)
+                if not (inp.is_visible() and inp.is_enabled()):
+                    continue
+                t = inp.get_attribute("type") or "text"
+                if t in ("number", "range"):
+                    inp.fill("-99999")
+                elif t == "email":
+                    inp.fill("invalid-email-address")
+                else:
+                    inp.fill("A" * 1000)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _mutation_test(page) -> None:
+        try:
+            buttons = page.locator('button, [role="button"]')
+            for b in range(min(buttons.count(), 3)):
+                btn = buttons.nth(b)
+                if btn.is_visible() and btn.is_enabled():
+                    btn.click(timeout=1000)
+                    page.wait_for_timeout(100)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Utilities
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _looks_like_api(url: str, content_type: str) -> bool:
+        text = f"{url} {content_type}".lower()
+        return any(token in text for token in ("/api/", "graphql", "application/json", ".json"))
+
+    @staticmethod
+    def _axe(page, script_path: str | None) -> list[dict[str, str]]:
+        if not script_path or not Path(script_path).exists():
+            return []
+        try:
+            page.add_script_tag(path=script_path)
+            results = page.evaluate(
+                "async () => { const r = await axe.run(); "
+                "return r.violations.map(v => ({id:v.id, impact:v.impact||'unknown', help:v.help})); }"
+            )
+            return [{str(k): str(v) for k, v in item.items()} for item in results]
+        except Exception:
+            return []

@@ -1,0 +1,195 @@
+"""Orchestrator: discovery → plan → audit → load → visual → functional → performance → report."""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from .api import api_smoke_test
+from .audits import audit_pages, compute_accessibility_score
+from .browser import BrowserUnavailable
+from .database import save_run
+from .functional import run_functional_tests
+from .history import compare_with_previous
+from .load import run_k6_smoke
+from .models import RunRequest, RunResult
+from .performance import performance_findings
+from .planner import create_test_plan
+from .reasoning import HeuristicReasoner, OpenAIResponsesReasoner, configured_reasoner
+from .reporting import write_reports
+from .safety import safety_check
+from .visual import compare_against_baseline
+from .verification import verify_database
+from .risk import assess_risk
+
+
+def run(request: RunRequest, output_dir: str = "artifacts") -> RunResult:
+    result = RunResult(request=request, output_dir=output_dir, status="running")
+    evidence_dir = result.artifact_dir / "evidence"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    start = time.perf_counter()
+    try:
+        # ── 0. Safety guard ──────────────────────────────────────────────────────
+        safety_issues = safety_check(request)
+        if safety_issues:
+            result.notes.extend(safety_issues)
+            result.status = "blocked"
+            write_reports(result)
+            return result
+
+        # ── 1. AI enrichment (optional) ──────────────────────────────────────────
+        enriched = request
+        reasoner = configured_reasoner(enriched)
+
+        # ── 2. Browser discovery ─────────────────────────────────────────────────
+        from .browser import PlaywrightBrowser
+        browser = PlaywrightBrowser()
+
+        try:
+            result.pages = browser.explore(enriched, evidence_dir)
+            result.flow_graph = browser.flow_graph
+        except BrowserUnavailable as exc:
+            result.notes.append(str(exc))
+            result.status = "error"
+            write_reports(result)
+            return result
+
+        # ── 3. Test case generation ──────────────────────────────────────────────
+        result.test_cases = create_test_plan(enriched)
+
+        # ── 4. Page audits (a11y, performance, security headers, CSRF, rate-limit, file upload) ──
+        result.findings.extend(audit_pages(enriched, result.pages))
+
+        # ── 5. API smoke tests (latency, auth probe, invalid payloads, authz) ────
+        result.findings.extend(api_smoke_test(enriched, result.pages))
+
+        # ── 6. Load testing (k6 + optional Locust) ───────────────────────────────
+        load_findings, load_notes = run_k6_smoke(enriched, evidence_dir)
+        result.findings.extend(load_findings)
+        result.notes.extend(load_notes)
+
+        # ── 7. Visual regression (light + dark mode, CLS) ───────────────────────
+        vis_findings, vis_notes = compare_against_baseline(
+            result.pages, enriched.baseline_dir, version=enriched.baseline_version,
+            approve=enriched.approve_visual_baseline,
+        )
+        result.findings.extend(vis_findings)
+        result.notes.extend(vis_notes)
+
+        # ── 8. Extended performance analysis (TTI, CLS, CPU, slow resources) ─────
+        result.findings.extend(performance_findings(result.pages, enriched))
+
+        # ── 9. Functional testing (logout, session timeout, CRUD, data persistence, error UX) ──
+        result.findings.extend(
+            run_functional_tests(enriched, result.pages, evidence_dir)
+        )
+        result.findings.extend(verify_database(enriched))
+
+        # Give the selected reasoning provider a chance to improve evidence-based triage.
+        result.findings = [
+            reasoner.enrich(finding, f"Application: {enriched.application_name}; URL: {enriched.url}")
+            for finding in result.findings
+        ]
+
+        # ── 10. Metrics ──────────────────────────────────────────────────────────
+        elapsed = time.perf_counter() - start
+        result.metrics["run_duration_s"] = round(elapsed, 2)
+        result.metrics["pages_count"] = float(len(result.pages))
+        result.metrics["findings_count"] = float(len(result.findings))
+        if result.pages:
+            result.metrics["average_load_ms"] = sum(
+                p.metrics.get("load_ms", 0) for p in result.pages
+            ) / len(result.pages)
+
+        # ── 11. Accessibility score ───────────────────────────────────────────────
+        result.accessibility_score = compute_accessibility_score(result.findings)
+        result.risk_assessment = assess_risk(result.findings, len(result.test_cases))
+
+        # ── 12. Regression detection ─────────────────────────────────────────────
+        result.regression = compare_with_previous(result)
+
+        # ── 13. Persist to database ───────────────────────────────────────────────
+        result.status = "completed"
+        try:
+            save_run(result, enriched.db_url)
+        except Exception:
+            pass
+
+        # ── 14. Report generation ─────────────────────────────────────────────────
+        write_reports(result)
+
+        # ── 15. Notifications ─────────────────────────────────────────────────────
+        _send_notifications(result, enriched)
+
+        return result
+    except Exception as exc:
+        elapsed = time.perf_counter() - start
+        result.status = "error"
+        result.notes.append(str(exc))
+        result.metrics["run_duration_s"] = round(elapsed, 2)
+        try:
+            write_reports(result)
+        except Exception:
+            pass
+        return result
+
+
+def _send_notifications(result: RunResult, request: RunRequest) -> None:
+    for url in request.notification_webhooks:
+        try:
+            from urllib.request import Request, urlopen
+            import json
+            payload = json.dumps({
+                "run_id": result.run_id,
+                "status": result.status,
+                "application": result.request.application_name,
+                "findings": len(result.findings),
+                "a11y_score": result.accessibility_score,
+            }).encode()
+            req = Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+            urlopen(req, timeout=10)
+        except Exception:
+            pass
+
+    if request.jira_webhook_url:
+        for finding in result.findings:
+            if finding.severity.value in {"Critical", "High"}:
+                try:
+                    from urllib.request import Request, urlopen
+                    import json
+                    payload = json.dumps({
+                        "fields": {
+                            "summary": f"[{finding.severity.value}] {finding.title}",
+                            "description": finding.actual,
+                            "priority": {"name": finding.priority},
+                        }
+                    }).encode()
+                    req = Request(
+                        request.jira_webhook_url, data=payload,
+                        headers={"Content-Type": "application/json"}, method="POST",
+                    )
+                    urlopen(req, timeout=10)
+                except Exception:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# Backward-compatible class wrapper (used by tests and CLI)
+# ---------------------------------------------------------------------------
+
+class AutonomousTestingAgent:
+    """Class wrapper around module-level run() for backward compatibility."""
+
+    def __init__(self, browser=None):
+        self._browser = browser
+
+    def run(self, request: RunRequest, output_dir: str = "artifacts") -> RunResult:
+        if self._browser is not None:
+            # Inject the fake/custom browser for testing
+            import qa_agent.browser as _bmod
+            _orig = _bmod.PlaywrightBrowser
+            _bmod.PlaywrightBrowser = lambda: self._browser  # type: ignore
+            try:
+                return run(request, output_dir)
+            finally:
+                _bmod.PlaywrightBrowser = _orig
+        return run(request, output_dir)

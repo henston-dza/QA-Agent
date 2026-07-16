@@ -1,0 +1,137 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# GitLab CI/CD — Autonomous AI QA Agent
+# ─────────────────────────────────────────────────────────────────────────────
+# Variables to set in GitLab CI/CD → Settings → Variables:
+#   QA_TARGET_URL     – the URL to test
+#   OPENAI_API_KEY    – (masked) OpenAI key for AI-assisted analysis
+#   SLACK_WEBHOOK_URL – (masked, optional) for Slack notifications
+#   TEAMS_WEBHOOK_URL – (masked, optional) for MS Teams notifications
+# ─────────────────────────────────────────────────────────────────────────────
+
+default:
+  image: python:3.11-slim
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq curl gnupg libnss3 libatk1.0-0
+        libatk-bridge2.0-0 libcups2 libxkbcommon0 libxcomposite1 libxdamage1
+        libxfixes3 libxrandr2 libgbm1 libasound2 libpangocairo-1.0-0 > /dev/null 2>&1
+    - pip install --quiet --upgrade pip
+    - pip install --quiet -e ".[browser,pdf,perf]"
+    - python -m playwright install --with-deps chromium
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stages
+# ─────────────────────────────────────────────────────────────────────────────
+
+stages:
+  - qa
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Nightly QA Run (scheduled + on merge to main)
+# ─────────────────────────────────────────────────────────────────────────────
+
+qa-nightly:
+  stage: qa
+  rules:
+    # Run on every merge to main
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    # Run on a nightly schedule (set via GitLab CI/CD Schedules at 02:00 UTC)
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    # Allow manual trigger
+    - when: manual
+      allow_failure: true
+
+  variables:
+    GIT_DEPTH: "1"
+
+  script:
+    # Build the request.json
+    - |
+      python - <<'EOF'
+      import json, os
+      url = os.environ.get("QA_TARGET_URL", "https://example.test")
+      req = {
+        "url": url,
+        "application_name": "GitLab Nightly QA",
+        "environment": "QA",
+        "security_authorized": True,
+        "allow_active_security_probes": False,
+        "csrf_check": True,
+        "rate_limit_check": True,
+        "file_upload_check": True,
+        "detect_overlaps": True,
+        "dark_mode_testing": True,
+        "test_logout": True,
+        "test_session_timeout": True,
+        "test_keyboard_navigation": True,
+      }
+      open("request.json", "w").write(json.dumps(req, indent=2))
+      print("Request:", json.dumps(req, indent=2))
+      EOF
+
+    # Run the QA Agent
+    - python -m qa_agent run request.json --output artifacts
+
+  after_script:
+    # Send Slack notification on failure
+    - |
+      if [ "$CI_JOB_STATUS" = "failed" ] && [ -n "$SLACK_WEBHOOK_URL" ]; then
+        curl -s -X POST "$SLACK_WEBHOOK_URL" \
+             -H "Content-Type: application/json" \
+             -d "{\"text\":\":x: *GitLab QA Nightly FAILED* — Pipeline #$CI_PIPELINE_ID on \`$CI_PROJECT_NAME\`\"}"
+      fi
+    # Send Teams notification on failure
+    - |
+      if [ "$CI_JOB_STATUS" = "failed" ] && [ -n "$TEAMS_WEBHOOK_URL" ]; then
+        curl -s -X POST "$TEAMS_WEBHOOK_URL" \
+             -H "Content-Type: application/json" \
+             -d "{\"text\":\"QA Nightly FAILED on $CI_PROJECT_NAME — Pipeline $CI_PIPELINE_ID\"}"
+      fi
+
+  artifacts:
+    name: "qa-agent-$CI_PIPELINE_ID"
+    when: always
+    expire_in: 30 days
+    paths:
+      - artifacts/
+    reports:
+      junit: artifacts/*/junit.xml
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Pull-request smoke (lighter run, no mutation, no load test)
+# ─────────────────────────────────────────────────────────────────────────────
+
+qa-mr-smoke:
+  stage: qa
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+  variables:
+    GIT_DEPTH: "1"
+
+  script:
+    - |
+      python - <<'EOF'
+      import json, os
+      url = os.environ.get("QA_TARGET_URL", "https://example.test")
+      req = {
+        "url": url,
+        "application_name": "GitLab MR Smoke",
+        "environment": "QA",
+        "max_pages": 5,
+        "security_authorized": True,
+        "allow_active_security_probes": False,
+        "csrf_check": True,
+        "detect_overlaps": True,
+      }
+      open("request.json", "w").write(json.dumps(req, indent=2))
+      EOF
+    - python -m qa_agent run request.json --output artifacts-mr
+
+  artifacts:
+    name: "qa-mr-smoke-$CI_PIPELINE_ID"
+    when: always
+    expire_in: 7 days
+    paths:
+      - artifacts-mr/
+    reports:
+      junit: artifacts-mr/*/junit.xml
