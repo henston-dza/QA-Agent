@@ -2,7 +2,7 @@ import json
 import os
 from pathlib import Path
 
-from .reasoning import HeuristicReasoner, OpenAIResponsesReasoner
+from qa_agent.logic.reasoning import HeuristicReasoner, OpenAIResponsesReasoner
 
 
 def _heuristic_chat_fallback(report_data: dict, query: str) -> str:

@@ -5,7 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-from .models import RunResult
+from qa_agent.core.models import RunResult
 
 _DEFAULT_DB = "qa_agent_runs.sqlite"
 

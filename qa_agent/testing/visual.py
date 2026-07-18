@@ -4,7 +4,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-from .models import Evidence, Finding, PageSnapshot, Severity
+from qa_agent.core.models import Evidence, Finding, PageSnapshot, Severity
 
 
 def compare_against_baseline(

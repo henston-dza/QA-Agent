@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .models import Evidence, Finding, PageSnapshot, RunRequest, Severity
+from qa_agent.core.models import Evidence, Finding, PageSnapshot, RunRequest, Severity
 
 
 def run_functional_tests(

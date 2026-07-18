@@ -10,7 +10,7 @@ from io import BytesIO
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from .env import load_environment
+from qa_agent.core.env import load_environment
 
 load_environment()
 
@@ -52,12 +52,12 @@ if _HAS_FASTAPI:
         return Path(__file__).resolve().parent.parent / "request.json"
 
     def _scheduler():
-        from .scheduler import RunScheduler
+        from qa_agent.exports.scheduler import RunScheduler
         return RunScheduler(str(_find_output_dir() / "schedules.json"))
 
     def _run_directory(run_id: str) -> Path:
         """Resolve a run's artifact directory, including custom output roots."""
-        from .database import get_run_output_dir
+        from qa_agent.core.database import get_run_output_dir
         output_root = get_run_output_dir(run_id) or str(_find_output_dir())
         return Path(output_root) / run_id
 
@@ -66,9 +66,9 @@ if _HAS_FASTAPI:
         current = _run_directory(run_id)
         if (current / "report.json").is_file():
             return current
-        from .database import get_run_findings, get_run_record
-        from .models import Finding, RunRequest, RunResult, Severity
-        from .reporting import write_reports
+        from qa_agent.core.database import get_run_findings, get_run_record
+        from qa_agent.core.models import Finding, RunRequest, RunResult, Severity
+        from qa_agent.exports.reporting import write_reports
         record = get_run_record(run_id)
         if not record:
             return current
@@ -122,7 +122,7 @@ if _HAS_FASTAPI:
 
     @app.get("/api/runs", summary="List all runs")
     async def list_runs(_: None = Depends(_authorize)):
-        from .database import list_runs as db_list
+        from qa_agent.core.database import list_runs as db_list
         runs = db_list()
         for run in runs:
             # Historical records can outlive the temporary folder that originally
@@ -133,13 +133,13 @@ if _HAS_FASTAPI:
 
     @app.delete("/api/runs", summary="Delete all runs")
     async def delete_all_runs(_: None = Depends(_authorize)):
-        from .database import delete_all_runs as db_delete_all
+        from qa_agent.core.database import delete_all_runs as db_delete_all
         db_delete_all()
         return {"deleted": True}
 
     @app.delete("/api/runs/{run_id}", summary="Delete a specific run")
     async def delete_run(run_id: str, _: None = Depends(_authorize)):
-        from .database import delete_run as db_delete
+        from qa_agent.core.database import delete_run as db_delete
         db_delete(run_id)
         return {"deleted": run_id}
 
@@ -193,7 +193,7 @@ if _HAS_FASTAPI:
         else:
             # Older runs may reference a cleaned-up temporary artifact folder.
             # Their persisted finding rows still provide a useful chart fallback.
-            from .database import get_run_findings
+            from qa_agent.core.database import get_run_findings
             findings = get_run_findings(run_id)
         for finding in findings:
             severity = finding.get("severity")
@@ -213,7 +213,7 @@ if _HAS_FASTAPI:
 
     @app.get("/api/runs/{run_id}/findings", summary="Get findings for a run")
     async def get_findings(run_id: str, _: None = Depends(_authorize)):
-        from .database import get_run_findings
+        from qa_agent.core.database import get_run_findings
         findings = get_run_findings(run_id)
         if not findings:
             raise HTTPException(status_code=404, detail="Run not found or has no findings")
@@ -221,8 +221,8 @@ if _HAS_FASTAPI:
 
     @app.post("/api/runs", summary="Start a new QA run")
     async def start_run(body: dict, _: None = Depends(_authorize)):
-        from .models import RunRequest
-        from .agent import run as agent_run
+        from qa_agent.core.models import RunRequest
+        from qa_agent.orchestration.agent import run as agent_run
         import asyncio, concurrent.futures
         request_file = _request_json_path()
         request_file.write_text(json.dumps(body, indent=2), encoding="utf-8")
@@ -258,7 +258,7 @@ if _HAS_FASTAPI:
         question = body.get("question", "").strip()
         if not question:
             raise HTTPException(status_code=400, detail="'question' field is required")
-        from .chat import ask_chat
+        from qa_agent.exports.chat import ask_chat
         answer = ask_chat(run_id, question, output_dir=str(output_dir))
         return {"run_id": run_id, "question": question, "answer": answer}
 
@@ -269,7 +269,7 @@ if _HAS_FASTAPI:
 
     def serve(host: str = "127.0.0.1", port: int = 8080, output_dir: str = "artifacts") -> None:
         os.environ["QA_OUTPUT_DIR"] = output_dir
-        from .agent import run as agent_run
+        from qa_agent.orchestration.agent import run as agent_run
         _scheduler().start(lambda payload: agent_run(__import__('qa_agent.models', fromlist=['RunRequest']).RunRequest.from_dict(payload), output_dir))
         uvicorn.run(app, host=host, port=port)
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from urllib.parse import urlparse
 
-from .models import DatabaseVerification, Evidence, Finding, RunRequest, Severity
+from qa_agent.core.models import DatabaseVerification, Evidence, Finding, RunRequest, Severity
 
 
 def verify_database(request: RunRequest) -> list[Finding]:

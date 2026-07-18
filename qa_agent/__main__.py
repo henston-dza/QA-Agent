@@ -1,3 +1,3 @@
-from .cli import main
+from qa_agent.cli import main
 
 main()

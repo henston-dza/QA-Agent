@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from urllib.parse import urlparse, urlunparse
 
-from .models import RunRequest
+from qa_agent.core.models import RunRequest
 
 
 class SafetyError(ValueError):

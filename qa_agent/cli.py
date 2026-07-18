@@ -5,13 +5,13 @@ import argparse
 import json
 from pathlib import Path
 
-from .env import load_environment
+from qa_agent.core.env import load_environment
 
 load_environment()
 
-from .agent import AutonomousTestingAgent
-from .models import RunRequest
-from .server import serve
+from qa_agent.core.models import RunRequest
+from qa_agent.exports.server import serve
+from qa_agent.orchestration.agent import AutonomousTestingAgent
 
 
 def main() -> None:
@@ -56,7 +56,7 @@ def main() -> None:
         return
 
     if args.command == "chat":
-        from .chat import ask_chat
+        from qa_agent.exports.chat import ask_chat
         print(ask_chat(args.run_id, args.query, args.output))
         return
 

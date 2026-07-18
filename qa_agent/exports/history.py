@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .models import RunResult
+from qa_agent.core.models import RunResult
 
 
 def compare_with_previous(result: RunResult) -> dict[str, str]:

@@ -9,7 +9,7 @@ from dataclasses import asdict
 from typing import Protocol
 from urllib.request import Request, urlopen
 
-from .models import Finding, RunRequest, TestCase
+from qa_agent.core.models import Finding, RunRequest, TestCase
 
 
 class Reasoner(Protocol):

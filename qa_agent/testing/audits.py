@@ -5,7 +5,7 @@ import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from .models import Evidence, Finding, PageSnapshot, RunRequest, Severity
+from qa_agent.core.models import Evidence, Finding, PageSnapshot, RunRequest, Severity
 
 
 # ---------------------------------------------------------------------------

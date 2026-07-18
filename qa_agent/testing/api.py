@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 
-from .models import Evidence, Finding, PageSnapshot, RunRequest, Severity
+from qa_agent.core.models import Evidence, Finding, PageSnapshot, RunRequest, Severity
 
 
 def discover_api_urls(pages: list[PageSnapshot]) -> list[str]:

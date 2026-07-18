@@ -1,7 +1,7 @@
 """Transparent, deterministic risk assessment for QA run reporting."""
 from __future__ import annotations
 
-from .models import Finding, Severity
+from qa_agent.core.models import Finding, Severity
 
 
 def assess_risk(findings: list[Finding], planned_checks: int) -> dict[str, object]:

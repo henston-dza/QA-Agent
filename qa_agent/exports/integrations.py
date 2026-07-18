@@ -13,7 +13,7 @@ import json
 import os
 from urllib.request import Request, urlopen
 
-from .models import RunResult
+from qa_agent.core.models import RunResult
 
 
 # ---------------------------------------------------------------------------

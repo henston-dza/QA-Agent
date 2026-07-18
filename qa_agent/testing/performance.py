@@ -1,7 +1,7 @@
 """Extended performance analysis: TTI, CPU, CLS, per-resource latency, slow queries."""
 from __future__ import annotations
 
-from .models import Evidence, Finding, PageSnapshot, RunRequest, Severity
+from qa_agent.core.models import Evidence, Finding, PageSnapshot, RunRequest, Severity
 
 try:
     import psutil as _psutil  # type: ignore

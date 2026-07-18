@@ -9,16 +9,16 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import urldefrag, urljoin
 
-from .models import PageSnapshot, RunRequest
-from .performance import (
+from qa_agent.core.models import PageSnapshot, RunRequest
+from qa_agent.logic.safety import canonical_url, same_origin
+from qa_agent.logic.self_healing import LocatorHealer, LocatorHint
+from qa_agent.testing.performance import (
     extract_resource_metrics,
     finish_cpu_measurement,
     get_cls,
     get_tti,
     start_cpu_measurement,
 )
-from .safety import canonical_url, same_origin
-from .self_healing import LocatorHealer, LocatorHint
 
 
 class BrowserUnavailable(RuntimeError):

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from .models import RunRequest, TestCase
-from .reasoning import configured_reasoner
+from qa_agent.core.models import RunRequest, TestCase
+from qa_agent.logic.reasoning import configured_reasoner
 
 
 def create_test_plan(request: RunRequest) -> list[TestCase]:

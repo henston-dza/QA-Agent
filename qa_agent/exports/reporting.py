@@ -8,8 +8,8 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 from xml.sax.saxutils import escape
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from .audits import classify_wcag_level
-from .models import RunResult
+from qa_agent.core.models import RunResult
+from qa_agent.testing.audits import classify_wcag_level
 
 
 def write_reports(result: RunResult) -> Path:
@@ -254,7 +254,7 @@ def _write_pdf(result: RunResult, path: Path) -> None:
         pdf.set_font("Helvetica", "", 11)
         pdf.cell(0, 8, _pdf_safe(f"Run ID: {result.run_id}  |  Status: {result.status}"), new_x="LMARGIN", new_y="NEXT")
         pdf.cell(0, 8, _pdf_safe(f"Pages: {len(result.pages)}  |  Findings: {len(result.findings)}  |  A11y Score: {result.accessibility_score:.1f}/100"), new_x="LMARGIN", new_y="NEXT")
-        from .audits import classify_wcag_level
+        from qa_agent.testing.audits import classify_wcag_level
         pdf.cell(0, 8, _pdf_safe(f"WCAG Level: {classify_wcag_level(result.accessibility_score)}"), new_x="LMARGIN", new_y="NEXT")
         pdf.ln(4)
         # Summary metrics

@@ -4,22 +4,22 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from .api import api_smoke_test
-from .audits import audit_pages, compute_accessibility_score
-from .browser import BrowserUnavailable
-from .database import save_run
-from .functional import run_functional_tests
-from .history import compare_with_previous
-from .load import run_k6_smoke
-from .models import RunRequest, RunResult
-from .performance import performance_findings
-from .planner import create_test_plan
-from .reasoning import HeuristicReasoner, OpenAIResponsesReasoner, configured_reasoner
-from .reporting import write_reports
-from .safety import safety_check
-from .visual import compare_against_baseline
-from .verification import verify_database
-from .risk import assess_risk
+from qa_agent.core.database import save_run
+from qa_agent.core.models import RunRequest, RunResult
+from qa_agent.exports.history import compare_with_previous
+from qa_agent.exports.reporting import write_reports
+from qa_agent.logic.planner import create_test_plan
+from qa_agent.logic.reasoning import HeuristicReasoner, OpenAIResponsesReasoner, configured_reasoner
+from qa_agent.logic.risk import assess_risk
+from qa_agent.logic.safety import safety_check
+from qa_agent.testing.api import api_smoke_test
+from qa_agent.testing.audits import audit_pages, compute_accessibility_score
+from qa_agent.testing.functional import run_functional_tests
+from qa_agent.testing.load import run_k6_smoke
+from qa_agent.testing.performance import performance_findings
+from qa_agent.testing.verification import verify_database
+from qa_agent.testing.visual import compare_against_baseline
+from qa_agent.browsering.browser import BrowserUnavailable
 
 
 def run(request: RunRequest, output_dir: str = "artifacts") -> RunResult:
@@ -41,7 +41,8 @@ def run(request: RunRequest, output_dir: str = "artifacts") -> RunResult:
         reasoner = configured_reasoner(enriched)
 
         # ── 2. Browser discovery ─────────────────────────────────────────────────
-        from .browser import PlaywrightBrowser
+        import qa_agent.browser as browser_module
+        PlaywrightBrowser = browser_module.PlaywrightBrowser
         browser = PlaywrightBrowser()
 
         try:

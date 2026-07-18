@@ -1,0 +1,27 @@
+# Core dependencies for Autonomous AI Testing Agent
+# Python >= 3.11 required
+
+# Browser automation
+playwright>=1.45
+
+# Image processing and visual testing
+Pillow>=10.0
+
+# Web server
+fastapi>=0.111
+uvicorn>=0.29
+
+# Database support
+psycopg2-binary>=2.9
+
+# PDF generation
+fpdf2>=2.7
+
+# Performance monitoring
+psutil>=5.9
+
+# Load testing
+locust>=2.20
+
+# OCR capability
+pytesseract>=0.3

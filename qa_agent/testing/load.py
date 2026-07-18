@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .models import Evidence, Finding, RunRequest, Severity
+from qa_agent.core.models import Evidence, Finding, RunRequest, Severity
 
 
 def run_k6_smoke(request: RunRequest, output_dir: Path) -> tuple[list[Finding], list[str]]:
