@@ -131,6 +131,18 @@ if _HAS_FASTAPI:
             run["report_available"] = (_recover_artifacts(run["run_id"]) / "report.json").is_file()
         return runs
 
+    @app.delete("/api/runs", summary="Delete all runs")
+    async def delete_all_runs(_: None = Depends(_authorize)):
+        from .database import delete_all_runs as db_delete_all
+        db_delete_all()
+        return {"deleted": True}
+
+    @app.delete("/api/runs/{run_id}", summary="Delete a specific run")
+    async def delete_run(run_id: str, _: None = Depends(_authorize)):
+        from .database import delete_run as db_delete
+        db_delete(run_id)
+        return {"deleted": run_id}
+
     @app.get("/api/runs/{run_id}", summary="Get run summary")
     async def get_run(run_id: str, _: None = Depends(_authorize)):
         result_file = _recover_artifacts(run_id) / "report.json"

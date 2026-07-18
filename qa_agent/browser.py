@@ -310,6 +310,10 @@ class PlaywrightBrowser:
                 ['input[type="password"]'],
             )
             self._submit_login_form(page, password_locator, request.credentials.submit_selector)
+            try:
+                page.wait_for_load_state("networkidle", timeout=5000)
+            except Exception:
+                pass
             page.wait_for_load_state("domcontentloaded", timeout=10000)
         except Exception:
             # A site may have a multi-step or SSO login that cannot be inferred safely.
@@ -421,41 +425,6 @@ class PlaywrightBrowser:
                         f"SECURITY_VULN_DIR_LISTING: Sensitive file exposed: {url}"
                     )
 
-            # Active security probes (SQLi, XSS)
-            if request.security_authorized and request.allow_active_security_probes:
-                self._active_security_probe(page, url, console_errors)
-
-            # Exploratory: negative / boundary inputs
-            self._negative_input_test(page)
-
-            # Exploratory: mutation (button clicks)
-            if request.allow_mutations:
-                self._mutation_test(page)
-
-            # Exploratory: back/forward, reload, new tab
-            if random.random() < 0.25:
-                try:
-                    page.go_back(wait_until="domcontentloaded")
-                    page.wait_for_timeout(100)
-                    page.go_forward(wait_until="domcontentloaded")
-                    page.wait_for_timeout(100)
-                except Exception:
-                    pass
-            if random.random() < 0.20:
-                try:
-                    page.reload(wait_until="domcontentloaded")
-                    page.wait_for_timeout(100)
-                except Exception:
-                    pass
-            if random.random() < 0.15:
-                try:
-                    tab = page.context.new_page()
-                    tab.goto(url, wait_until="domcontentloaded")
-                    tab.wait_for_timeout(100)
-                    tab.close()
-                except Exception:
-                    pass
-
             # Collect DOM data
             dom = page.evaluate(_DOM_EVAL)
             tti_val = get_tti(page)
@@ -520,6 +489,50 @@ class PlaywrightBrowser:
                 dom.get("formsDetail", []),
             )
             snapshots.append(snap)
+
+            old_err = len(console_errors)
+            old_fail = len(failed_requests)
+
+            # Active security probes (SQLi, XSS)
+            if request.security_authorized and request.allow_active_security_probes:
+                self._active_security_probe(page, url, console_errors)
+
+            # Exploratory: negative / boundary inputs
+            if request.allow_mutations:
+                self._negative_input_test(page)
+
+            # Exploratory: mutation (button clicks)
+            if request.allow_mutations:
+                self._mutation_test(page)
+
+            # Exploratory: back/forward, reload, new tab
+            if random.random() < 0.25:
+                try:
+                    page.go_back(wait_until="domcontentloaded")
+                    page.wait_for_timeout(100)
+                    page.go_forward(wait_until="domcontentloaded")
+                    page.wait_for_timeout(100)
+                except Exception:
+                    pass
+            if random.random() < 0.20:
+                try:
+                    page.reload(wait_until="domcontentloaded")
+                    page.wait_for_timeout(100)
+                except Exception:
+                    pass
+            if random.random() < 0.15:
+                try:
+                    tab = page.context.new_page()
+                    tab.goto(url, wait_until="domcontentloaded")
+                    tab.wait_for_timeout(100)
+                    tab.close()
+                except Exception:
+                    pass
+
+            if len(console_errors) > old_err:
+                snap.console_errors.extend(console_errors[old_err:])
+            if len(failed_requests) > old_fail:
+                snap.failed_requests.extend(failed_requests[old_fail:])
 
             if depth < request.max_depth:
                 queue.extend(

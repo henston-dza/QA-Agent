@@ -98,7 +98,71 @@ def save_run(result: RunResult, db_url: str | None = None) -> None:
             pass
     finally:
         conn.close()
+        
+def delete_all_runs(db_url: str | None = None) -> None:
+    import shutil
+    conn, ph = _open(db_url)
+    try:
+        _init(conn, ph)
+        c = conn.cursor()
+        c.execute("DELETE FROM runs")
+        c.execute("DELETE FROM findings")
+        c.execute("DELETE FROM pages")
+        c.execute("DELETE FROM test_cases")
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    finally:
+        conn.close()
+    
+    # Also delete the artifacts folder
+    import os
+    try:
+        if "QA_ARTIFACT_DIR" in os.environ:
+            artifact_dir = Path(os.environ["QA_ARTIFACT_DIR"])
+        else:
+            artifact_dir = Path(os.getcwd()) / "artifacts"
+        if artifact_dir.exists():
+            for item in artifact_dir.iterdir():
+                if item.is_dir():
+                    shutil.rmtree(item)
+    except Exception:
+        pass
 
+def delete_run(run_id: str, db_url: str | None = None) -> None:
+    import shutil
+    conn, ph = _open(db_url)
+    try:
+        _init(conn, ph)
+        c = conn.cursor()
+        c.execute(f"DELETE FROM runs WHERE run_id={ph}", (run_id,))
+        c.execute(f"DELETE FROM findings WHERE run_id={ph}", (run_id,))
+        c.execute(f"DELETE FROM pages WHERE run_id={ph}", (run_id,))
+        c.execute(f"DELETE FROM test_cases WHERE run_id={ph}", (run_id,))
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    finally:
+        conn.close()
+    
+    # Also delete the artifact folder
+    import os
+    try:
+        if "QA_ARTIFACT_DIR" in os.environ:
+            artifact_dir = Path(os.environ["QA_ARTIFACT_DIR"])
+        else:
+            artifact_dir = Path(os.getcwd()) / "artifacts"
+        run_dir = artifact_dir / run_id
+        if run_dir.is_dir():
+            shutil.rmtree(run_dir)
+    except Exception:
+        pass
 
 def list_runs(db_url: str | None = None, limit: int = 50) -> list[dict]:
     """Return summary rows for recent runs."""

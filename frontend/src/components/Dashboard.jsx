@@ -27,6 +27,7 @@ const DEFAULT_FORM = {
   rate_limit_check: false,
   file_upload_check: false,
   test_keyboard_navigation: false,
+  allow_mutations: false,
   allow_production: false,
   headless: true,
 }
@@ -57,6 +58,7 @@ const SAMPLE_FORM = {
   rate_limit_check: true,
   file_upload_check: false,
   test_keyboard_navigation: true,
+  allow_mutations: true,
   allow_production: false,
   headless: true,
 }
@@ -113,6 +115,27 @@ export default function Dashboard({ showOnlyTable = false }) {
       setSeverityCounts({ Low: 0, Medium: 0, High: 0, Critical: 0 })
     } finally {
       setLoading(false)
+    }
+  }
+
+  const clearHistory = async () => {
+    if (!window.confirm("Are you sure you want to clear all run history? This action cannot be undone.")) return;
+    try {
+      await fetch('/api/runs', { method: 'DELETE' });
+      await loadRuns();
+    } catch (e) {
+      console.error("Failed to clear history", e);
+    }
+  }
+
+  const deleteRun = async (event, runId) => {
+    event.stopPropagation();
+    if (!window.confirm("Are you sure you want to delete this run?")) return;
+    try {
+      await fetch(`/api/runs/${runId}`, { method: 'DELETE' });
+      await loadRuns();
+    } catch (e) {
+      console.error("Failed to delete run", e);
     }
   }
 
@@ -185,6 +208,7 @@ export default function Dashboard({ showOnlyTable = false }) {
       rate_limit_check: form.rate_limit_check,
       file_upload_check: form.file_upload_check,
       test_keyboard_navigation: form.test_keyboard_navigation,
+      allow_mutations: form.allow_mutations,
       allow_production: form.allow_production,
       headless: form.headless,
     }
@@ -238,6 +262,7 @@ export default function Dashboard({ showOnlyTable = false }) {
       rate_limit_check: form.rate_limit_check,
       file_upload_check: form.file_upload_check,
       test_keyboard_navigation: form.test_keyboard_navigation,
+      allow_mutations: form.allow_mutations,
       allow_production: form.allow_production,
       headless: form.headless,
     }
@@ -434,6 +459,7 @@ export default function Dashboard({ showOnlyTable = false }) {
                 ['rate_limit_check', 'Rate limiting'],
                 ['file_upload_check', 'File upload checks'],
                 ['test_keyboard_navigation', 'Keyboard navigation'],
+                ['allow_mutations', 'Exploratory Mutations'],
                 ['allow_production', 'Allow production'],
                 ['headless', 'Headless mode'],
               ].map(([key, label]) => (
@@ -453,6 +479,7 @@ export default function Dashboard({ showOnlyTable = false }) {
                 {submitting ? 'Starting run...' : 'Start QA Run'}
               </button>
               <button className="btn btn-ghost" type="button" onClick={loadRuns} disabled={submitting}>Refresh results</button>
+              <button className="btn btn-ghost" type="button" onClick={clearHistory} disabled={submitting || runs.length === 0} style={{color: 'red'}}>Clear history</button>
             </div>
           </form>
         </section>
@@ -662,6 +689,7 @@ export default function Dashboard({ showOnlyTable = false }) {
                   <th>Findings</th>
                   <th>A11y Score</th>
                   <th>Created At</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -688,6 +716,15 @@ export default function Dashboard({ showOnlyTable = false }) {
                     </td>
                     <td>
                       {run.created_at ? new Date(run.created_at).toLocaleDateString() : '—'}
+                    </td>
+                    <td>
+                      <button 
+                        onClick={(e) => deleteRun(e, run.run_id)} 
+                        title="Delete this run"
+                        style={{ background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '1.2rem', padding: '0.2rem' }}
+                      >
+                        🗑️
+                      </button>
                     </td>
                   </tr>
                 ))}

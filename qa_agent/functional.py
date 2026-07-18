@@ -91,6 +91,10 @@ def _login(page, request: RunRequest, timeout_error) -> bool:
             page.get_by_role("button", name="sign in").or_(
                 page.get_by_role("button", name="log in")
             ).first.click(timeout=5000)
+        try:
+            page.wait_for_load_state("networkidle", timeout=5000)
+        except Exception:
+            pass
         page.wait_for_load_state("domcontentloaded", timeout=10000)
         # A password control still visible after submit is a strong sign that login failed.
         return not page.locator(request.credentials.password_selector).first.is_visible()
