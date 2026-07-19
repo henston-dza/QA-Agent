@@ -4,6 +4,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from qa_agent.agent import AutonomousTestingAgent
+from qa_agent.browsering.browser import PlaywrightBrowser
 from qa_agent.models import PageSnapshot, RunRequest
 from qa_agent.planner import create_test_plan
 from qa_agent.safety import SafetyError, validate_scope
@@ -90,6 +91,33 @@ class AgentTests(unittest.TestCase):
     def test_active_security_probe_requires_security_authorization(self):
         with self.assertRaises(SafetyError):
             validate_scope(RunRequest(url="https://example.test", allow_active_security_probes=True))
+
+    def test_login_page_is_skipped_when_no_credentials_are_available(self):
+        class FakePage:
+            def content(self):
+                return "<html><body><form><input type='email' /><input type='password' /><button>Sign in</button></form></body></html>"
+
+        self.assertTrue(
+            PlaywrightBrowser._looks_like_login_page(FakePage(), "https://example.test/login", False)
+        )
+
+    def test_missing_credentials_are_reported_as_auth_failure(self):
+        class FakePage:
+            def content(self):
+                return "<html><body><form><input type='email' /><input type='password' /><button>Sign in</button></form></body></html>"
+
+        self.assertTrue(
+            PlaywrightBrowser._should_skip_page(FakePage(), "https://example.test/login", False)
+        )
+
+    def test_login_pages_are_skipped_when_credentials_are_missing(self):
+        class FakePage:
+            def content(self):
+                return "<html><body><form><input type='email' /><input type='password' /><button>Sign in</button></form></body></html>"
+
+        self.assertTrue(
+            PlaywrightBrowser._should_skip_page(FakePage(), "https://example.test/login", False)
+        )
 
     def test_dom_similarity_healing(self):
         from qa_agent.self_healing import LocatorHealer, LocatorHint

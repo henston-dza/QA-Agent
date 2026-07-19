@@ -63,7 +63,7 @@ const SAMPLE_FORM = {
   headless: true,
 }
 
-const BROWSER_CHOICES = ['chromium', 'firefox', 'webkit', 'edge']
+const BROWSER_CHOICES = ['chromium', 'firefox', 'webkit']
 const ENVIRONMENTS = ['QA', 'UAT', 'Production']
 
 function splitLines(value) {

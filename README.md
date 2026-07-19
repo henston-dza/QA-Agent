@@ -7,6 +7,7 @@ A safety-first autonomous web-application testing platform. It uses an OpenAI Re
 - Application inventory: pages, links, forms, buttons, inputs, headings, browser console errors, failed requests, and API resource hints
 - Risk-based test planning from descriptions, roles, workflows, priorities, and business rules; optional GPT-5.5 planning and bug triage
 - Configurable login, semantic locator fallbacks, same-origin exploration, multi-browser runs, and mobile emulation
+- When no login credentials are supplied, the agent skips sign-in pages and continues exploring other reachable pages instead of repeatedly trying to fill the login form
 - Accessibility baseline checks plus optional axe-core WCAG rule execution
 - Browser performance measurements: navigation timing, FCP, LCP, JS heap, and resource counts; opt-in k6 smoke-load tests
 - Passive security checks for HTTPS, response headers, and cookie flags; active security actions remain explicitly gated
@@ -42,9 +43,12 @@ Database verification accepts only `SELECT` queries. Visual tests compare only a
 Install Python 3.11+ and the browser extra, then install a Chromium browser:
 
 ```powershell
+python -m pip install -r requirements.txt
 python -m pip install -e ".[browser,visual]"
 python -m playwright install chromium
 ```
+
+If you prefer a minimal setup for local development, the requirements file covers the core Python dependencies; the editable install adds the CLI entry point and browser extras.
 
 Create `request.json`:
 
@@ -62,13 +66,15 @@ Create `request.json`:
 }
 ```
 
+Supported Playwright browsers are currently `chromium`, `firefox`, and `webkit`.
+
 Run a test session:
 
 ```powershell
 python -m qa_agent run request.json --output artifacts
 ```
 
-Reports are written under `artifacts/<run-id>/`. Open `report.html` to view the dashboard. Each completed run includes `report.pdf`, `findings.xlsx`, `report.json`, `junit.xml`, and an `allure-results/` directory in addition to the HTML report.
+The package also installs a console entry point named `qa-agent`, so `qa-agent run request.json --output artifacts` works the same way after installation. Reports are written under `artifacts/<run-id>/`. Open `report.html` to view the dashboard. Each completed run includes `report.pdf`, `findings.xlsx`, `report.json`, `junit.xml`, and an `allure-results/` directory in addition to the HTML report.
 
 Start the local API (optional):
 
@@ -99,17 +105,19 @@ python -m qa_agent serve --port 8080
 
 ## Project structure
 
-- `qa_agent/agent.py` - orchestration, planning, execution, and finding creation
-- `qa_agent/browser.py` - optional Playwright browser adapter and bounded discovery
-- `qa_agent/audits.py` - accessibility, performance, visual, and security-header checks
-- `qa_agent/api.py` - API discovery and OpenAPI-backed GET smoke testing
-- `qa_agent/reasoning.py` - GPT-5.5 Responses API planner and deterministic fallback
-- `qa_agent/visual.py` - screenshot baseline comparison
-- `qa_agent/load.py` - opt-in k6 smoke-load runner
-- `qa_agent/history.py` - run-to-run regression comparison
-- `qa_agent/integrations.py` - explicitly configured Jira/notification webhooks
-- `qa_agent/reporting.py` - JSON, HTML dashboard, and JUnit exporters
-- `qa_agent/server.py` - dependency-free local API
+- `qa_agent/cli.py` - CLI entry point for `run`, `serve`, and `chat`
+- `qa_agent/orchestration/agent.py` - orchestration, planning, execution, and finding creation
+- `qa_agent/browsering/browser.py` - Playwright browser adapter and bounded discovery
+- `qa_agent/testing/audits.py` - accessibility, performance, visual, and security-header checks
+- `qa_agent/testing/api.py` - API discovery andOpenAPI-backed GET smoke testing
+- `qa_agent/logic/reasoning.py` - Responses API planner and deterministic fallback
+- `qa_agent/testing/visual.py` - screenshot baseline comparison
+- `qa_agent/testing/load.py` - opt-in k6 smoke-load runner
+- `qa_agent/exports/history.py` - run-to-run regression comparison
+- `qa_agent/exports/integrations.py` - explicitly configured Jira/notification webhooks
+- `qa_agent/exports/reporting.py` - JSON, HTML dashboard, and JUnit exporters
+- `qa_agent/exports/server.py` - local FastAPI/HTTP API server and dashboard host
+- `qa_agent/exports/scheduler.py` - persistent interval scheduler for approved QA requests
 - `tests/` - deterministic unit tests for safety, planning, and reporting
 
 ## Deliberate MVP limits

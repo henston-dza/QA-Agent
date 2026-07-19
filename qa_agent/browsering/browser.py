@@ -493,16 +493,24 @@ class PlaywrightBrowser:
             old_err = len(console_errors)
             old_fail = len(failed_requests)
 
+            should_skip = self._should_skip_page(
+                page,
+                url,
+                bool(request.credentials.username and request.credentials.password),
+            )
+            if should_skip:
+                continue
+
             # Active security probes (SQLi, XSS)
-            if request.security_authorized and request.allow_active_security_probes:
+            if request.security_authorized and request.allow_active_security_probes and not is_login_page:
                 self._active_security_probe(page, url, console_errors)
 
             # Exploratory: negative / boundary inputs
-            if request.allow_mutations:
+            if request.allow_mutations and not is_login_page:
                 self._negative_input_test(page)
 
             # Exploratory: mutation (button clicks)
-            if request.allow_mutations:
+            if request.allow_mutations and not is_login_page:
                 self._mutation_test(page)
 
             # Exploratory: back/forward, reload, new tab
@@ -545,6 +553,54 @@ class PlaywrightBrowser:
     # ------------------------------------------------------------------
     # Security probes
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _looks_like_login_page(page, url: str, has_credentials: bool) -> bool:
+        if has_credentials:
+            return False
+        try:
+            content = page.content().lower()
+        except Exception:
+            return False
+        if not content:
+            return False
+
+        auth_terms = ("sign in", "log in", "login", "forgot password", "remember me", "username", "email", "password")
+        if not any(term in content for term in auth_terms):
+            return False
+
+        has_password_input = 'type="password"' in content or "type='password'" in content or 'name="password"' in content
+        has_login_signal = any(term in content for term in ("sign in", "log in", "login", "forgot password"))
+        has_identity_field = (
+            'type="email"' in content
+            or 'name="username"' in content
+            or 'name="email"' in content
+            or 'autocomplete="username"' in content
+        )
+        url_is_auth = any(token in url.lower() for token in ("/login", "/signin", "/sign-in", "/auth", "/account/login"))
+        return (has_password_input and (has_login_signal or has_identity_field)) or url_is_auth
+
+    @staticmethod
+    def _should_skip_page(page, url: str, has_credentials: bool) -> bool:
+        if has_credentials:
+            return False
+        try:
+            content = page.content().lower()
+        except Exception:
+            return False
+        if not content:
+            return False
+
+        has_password_input = 'type="password"' in content or "type='password'" in content or 'name="password"' in content
+        has_login_signal = any(term in content for term in ("sign in", "log in", "login", "forgot password"))
+        has_identity_field = (
+            'type="email"' in content
+            or 'name="username"' in content
+            or 'name="email"' in content
+            or 'autocomplete="username"' in content
+        )
+        url_is_auth = any(token in url.lower() for token in ("/login", "/signin", "/sign-in", "/auth", "/account/login"))
+        return (has_password_input and has_identity_field) or (has_login_signal and has_password_input) or url_is_auth
 
     @staticmethod
     def _active_security_probe(page, url: str, console_errors: list[str]) -> None:
