@@ -263,7 +263,7 @@ if _HAS_FASTAPI:
         return {"run_id": run_id, "question": question, "answer": answer}
 
     # Serve React build if it exists
-    _frontend_dist = Path(__file__).parent.parent / "frontend" / "dist"
+    _frontend_dist = Path(__file__).parent.parent.parent / "frontend" / "dist"
     if _frontend_dist.exists():
         app.mount("/", StaticFiles(directory=str(_frontend_dist), html=True), name="frontend")
 

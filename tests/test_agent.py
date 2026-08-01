@@ -88,6 +88,27 @@ class AgentTests(unittest.TestCase):
         self.assertIn("AUTHZ-001", ids)
         self.assertTrue(any(case.id.startswith("ROLE-") for case in cases))
 
+    def test_planner_uses_description_and_workflow_details_for_targeted_cases(self):
+        cases = create_test_plan(
+            RunRequest(
+                url="https://example.test",
+                description="Customers transfer funds and pay bills",
+                expected_workflows=["Transfer funds"],
+                business_rules=["Transfers require confirmation"],
+                test_priorities=["high-risk payment flows"],
+            )
+        )
+        ids = {case.id for case in cases}
+        self.assertIn("TRANSFER-001", ids)
+        self.assertIn("PAY-001", ids)
+        self.assertTrue(any(case.id.startswith("RULE-") for case in cases))
+
+        workflow_case = next(case for case in cases if case.id.startswith("FLOW-"))
+        rule_case = next(case for case in cases if case.id.startswith("RULE-"))
+        self.assertIn("transfer funds", " ".join(workflow_case.steps).lower())
+        self.assertIn("transfer funds", workflow_case.expected.lower())
+        self.assertIn("confirmation", rule_case.expected.lower())
+
     def test_active_security_probe_requires_security_authorization(self):
         with self.assertRaises(SafetyError):
             validate_scope(RunRequest(url="https://example.test", allow_active_security_probes=True))

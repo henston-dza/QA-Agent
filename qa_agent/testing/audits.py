@@ -16,7 +16,15 @@ def audit_pages(request: RunRequest, pages: list[PageSnapshot]) -> list[Finding]
     findings: list[Finding] = []
     for page in pages:
         steps = [f"Open {page.url}"]
-        evidence = [Evidence("screenshot", page.screenshot or "", page.url)]
+        # Plain page screenshot used as fallback evidence
+        plain_evidence = [Evidence("screenshot", page.screenshot or "", page.url)]
+        # Accessibility screenshot (elements highlighted) preferred for a11y findings
+        a11y_evidence = (
+            [Evidence("screenshot", page.accessibility_screenshot, page.url + " (highlighted)")]
+            if page.accessibility_screenshot
+            else plain_evidence
+        )
+        evidence = plain_evidence
 
         if page.status and page.status >= 400:
             findings.append(_finding(
@@ -28,14 +36,14 @@ def audit_pages(request: RunRequest, pages: list[PageSnapshot]) -> list[Finding]
             findings.append(_finding(
                 "Document language is missing", Severity.MEDIUM, "accessibility", steps,
                 "The root HTML element declares its language.",
-                "No lang attribute was detected.", evidence,
+                "No lang attribute was detected.", a11y_evidence,
             ))
         missing_alt = [img for img in page.images if not img["alt"].strip()]
         if missing_alt:
             findings.append(_finding(
                 "Images are missing alternative text", Severity.MEDIUM, "accessibility", steps,
                 "Informative images have meaningful alternative text.",
-                f"{len(missing_alt)} image(s) have an empty alt attribute.", evidence,
+                f"{len(missing_alt)} image(s) have an empty alt attribute.", a11y_evidence,
             ))
         unlabelled = [
             i for i in page.inputs
@@ -46,13 +54,13 @@ def audit_pages(request: RunRequest, pages: list[PageSnapshot]) -> list[Finding]
             findings.append(_finding(
                 "Form inputs lack a programmatic label", Severity.HIGH, "accessibility", steps,
                 "Each input has an associated label, name, or identifier.",
-                f"{len(unlabelled)} input(s) have no label or identifier.", evidence,
+                f"{len(unlabelled)} input(s) have no label or identifier.", a11y_evidence,
             ))
         if not page.has_main_landmark:
             findings.append(_finding(
                 "Main landmark is missing", Severity.LOW, "accessibility", steps,
                 "Page content is wrapped in <main> or role=main.",
-                "No main landmark was detected.", evidence,
+                "No main landmark was detected.", a11y_evidence,
             ))
         if page.metrics.get("load_ms", 0) > 4000:
             findings.append(_finding(
@@ -73,13 +81,18 @@ def audit_pages(request: RunRequest, pages: list[PageSnapshot]) -> list[Finding]
                 "Navigation lacks semantic <nav> landmark", Severity.LOW, "accessibility", steps,
                 "Navigation links are wrapped in a <nav> element or role=navigation.",
                 "No nav-landmark links detected despite page having links.",
-                evidence,
+                a11y_evidence,
             ))
 
         # Console errors (security + generic)
         if page.console_errors:
             security_findings: list[Finding] = []
             other_errors: list[str] = []
+            # Build interaction evidence: include any post-probe / post-mutation screenshots
+            interaction_evidence = [
+                Evidence("screenshot", path, "post-interaction state")
+                for path in page.interaction_screenshots
+            ] if page.interaction_screenshots else []
             for err in page.console_errors:
                 if err.startswith("SECURITY_VULN_XSS:"):
                     security_findings.append(Finding(
@@ -90,7 +103,7 @@ def audit_pages(request: RunRequest, pages: list[PageSnapshot]) -> list[Finding]
                         err,
                         "Input validation or output encoding is missing.",
                         "Ensure all user inputs are properly escaped and sanitised on server and client.",
-                        evidence,
+                        evidence + interaction_evidence,
                     ))
                 elif err.startswith("SECURITY_VULN_SQLI:"):
                     security_findings.append(Finding(
@@ -101,7 +114,7 @@ def audit_pages(request: RunRequest, pages: list[PageSnapshot]) -> list[Finding]
                         err,
                         "User input is directly concatenated into DB queries.",
                         "Use parameterised queries and prepared statements.",
-                        evidence,
+                        evidence + interaction_evidence,
                     ))
                 elif err.startswith("SECURITY_VULN_DIR_LISTING:"):
                     security_findings.append(Finding(
@@ -122,7 +135,7 @@ def audit_pages(request: RunRequest, pages: list[PageSnapshot]) -> list[Finding]
                     "Browser console errors detected", Severity.MEDIUM, "browser", steps,
                     "The browser console is free of unexpected errors.",
                     other_errors[0][:500],
-                    evidence + [Evidence("console", detail="\n".join(other_errors[:10]))],
+                    evidence + [Evidence("console", detail="\n".join(other_errors[:10]))] + interaction_evidence,
                 ))
 
         if page.failed_requests:

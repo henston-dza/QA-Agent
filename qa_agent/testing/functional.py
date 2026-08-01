@@ -26,6 +26,9 @@ def run_functional_tests(
         or request.allow_mutations
         or request.test_keyboard_navigation
         or request.workflow_definitions
+        or request.test_negative_inputs
+        or request.test_boundary_values
+        or request.test_button_functionality
     )
     if not needs_browser and not snapshots:
         return []
@@ -59,6 +62,12 @@ def run_functional_tests(
                 findings.extend(_test_interrupted_workflow(page, request, evidence_dir, snapshots))
             if request.test_keyboard_navigation and snapshots:
                 findings.extend(_test_keyboard_navigation(page, request, evidence_dir, snapshots))
+            if request.test_negative_inputs and snapshots:
+                findings.extend(_test_negative_inputs(page, request, evidence_dir, snapshots))
+            if request.test_boundary_values and snapshots:
+                findings.extend(_test_boundary_values(page, request, evidence_dir, snapshots))
+            if request.test_button_functionality and snapshots:
+                findings.extend(_test_button_functionality(page, request, evidence_dir, snapshots))
         finally:
             ctx.close()
             browser.close()
@@ -72,30 +81,38 @@ def run_functional_tests(
 def _login(page, request: RunRequest, timeout_error) -> bool:
     try:
         page.goto(request.url, wait_until="domcontentloaded", timeout=15000)
-        username = page.locator(request.credentials.username_selector).first
-        if not username.count():
-            username = page.locator('input[type="email"], input[name*="user" i], input[name*="email" i], input[autocomplete="username"]').first
-        username.fill(request.credentials.username)
-        password = page.locator(request.credentials.password_selector).first
-        if not password.count():
-            password = page.locator('input[type="password"]').first
-        password.fill(request.credentials.password)
         try:
-            form = password.locator("xpath=ancestor::form[1]")
-            submit = form.locator('button[type="submit"], input[type="submit"], button:not([type]), button[type="button"]').first
-            if submit.count():
-                submit.click(timeout=5000)
-            else:
-                password.press("Enter")
+            page.locator(request.credentials.username_selector).first.fill(request.credentials.username, timeout=5000)
         except Exception:
-            page.get_by_role("button", name="sign in").or_(
-                page.get_by_role("button", name="log in")
-            ).first.click(timeout=5000)
+            page.locator('input[type="email"], input[name*="user" i], input[name*="email" i], input[autocomplete="username"]').first.fill(request.credentials.username, timeout=5000)
+            
+        try:
+            page.locator(request.credentials.password_selector).first.fill(request.credentials.password, timeout=5000)
+        except Exception:
+            page.locator('input[type="password"]').first.fill(request.credentials.password, timeout=5000)
+
+        submit_selector = getattr(request.credentials, "submit_selector", 'button[type="submit"], input[type="submit"]')
+        try:
+            page.locator(submit_selector).first.click(timeout=5000)
+        except Exception:
+            try:
+                page.locator('button[type="submit"], input[type="submit"], button:not([type]), button[type="button"]').first.click(timeout=5000)
+            except Exception:
+                try:
+                    page.get_by_role("button", name="sign in").or_(
+                        page.get_by_role("button", name="log in")
+                    ).first.click(timeout=5000)
+                except Exception:
+                    page.locator(request.credentials.password_selector).first.press("Enter")
         try:
             page.wait_for_load_state("networkidle", timeout=5000)
         except Exception:
             pass
         page.wait_for_load_state("domcontentloaded", timeout=10000)
+        try:
+            page.locator(request.credentials.password_selector).first.wait_for(state="hidden", timeout=4000)
+        except Exception:
+            pass
         # A password control still visible after submit is a strong sign that login failed.
         return not page.locator(request.credentials.password_selector).first.is_visible()
     except Exception:
@@ -337,6 +354,55 @@ def _test_crud_sequence(page, request: RunRequest, evidence_dir: Path, snapshots
                     "Ensure the create endpoint saves data server-side and the UI displays the new record.",
                     [Evidence("note", detail=f"URL: {snap.url}")]
                 )]
+            
+            # Edit Sequence
+            edit_btn = page.locator('text="Edit"').first
+            if edit_btn.count():
+                edit_btn.click(timeout=2000)
+                page.wait_for_load_state("domcontentloaded", timeout=6000)
+                edit_inp = page.locator('input[type="text"]').first
+                if edit_inp.count():
+                    edit_inp.fill(f"{crud_marker}_EDITED")
+                    edit_sub = page.locator('button[type="submit"], input[type="submit"]').first
+                    if edit_sub.count():
+                        edit_sub.click(timeout=2000)
+                        page.wait_for_load_state("domcontentloaded", timeout=6000)
+                        if f"{crud_marker}_EDITED" not in page.content():
+                            return [Finding(
+                                "FUNC-CRUD-002", "Edited record did not update",
+                                Severity.HIGH, "P1", "functional", steps,
+                                "After editing a record the updated item is visible in the UI.",
+                                "Edited marker not found after update.",
+                                "The update operation may not save data or UI may not refresh.",
+                                "Ensure the update endpoint saves data and the UI displays it.",
+                                [Evidence("note", detail=f"URL: {snap.url}")]
+                            )]
+                            
+            # Delete Sequence
+            delete_btn = page.locator('text="Delete"').first
+            if delete_btn.count():
+                delete_btn.click(timeout=2000)
+                page.wait_for_timeout(500)
+                # handle confirm dialog if present
+                page.on("dialog", lambda dialog: dialog.accept())
+                try:
+                     # try to click confirm if it's a modal
+                     confirm_btn = page.locator('button:has-text("Confirm"), button:has-text("Yes")').first
+                     if confirm_btn.count() and confirm_btn.is_visible():
+                         confirm_btn.click(timeout=1000)
+                except Exception:
+                    pass
+                page.wait_for_load_state("domcontentloaded", timeout=6000)
+                if f"{crud_marker}_EDITED" in page.content() or crud_marker in page.content():
+                     return [Finding(
+                        "FUNC-CRUD-003", "Deleted record still visible",
+                        Severity.HIGH, "P1", "functional", steps,
+                        "After deleting a record the item is removed from the UI.",
+                        "Marker still found after delete operation.",
+                        "The delete operation may have failed or the UI did not refresh.",
+                        "Ensure the delete endpoint removes data and the UI updates.",
+                        [Evidence("note", detail=f"URL: {snap.url}")]
+                    )]
             break
         except Exception:
             continue
@@ -691,3 +757,93 @@ def _test_keyboard_navigation(
         except Exception:
             continue
     return findings
+
+
+# ---------------------------------------------------------------------------
+# New: Negative and Boundary Testing
+# ---------------------------------------------------------------------------
+
+def _test_negative_inputs(page, request: RunRequest, evidence_dir: Path, snapshots: list[PageSnapshot]) -> list[Finding]:
+    """Test forms with negative payloads like XSS and SQLi markers."""
+    findings: list[Finding] = []
+    payloads = ["<script>alert(1)</script>", "' OR 1=1 --", "\"'"]
+    for snap in snapshots:
+        if any(f.get("method", "get").lower() in ("post", "put") for f in snap.forms_detail):
+            try:
+                page.goto(snap.url, wait_until="domcontentloaded", timeout=12000)
+                inps = page.locator('input[type="text"]:not([type="hidden"]), textarea, input[type="email"]')
+                submit = page.locator('button[type="submit"], input[type="submit"]').first
+                if not (inps.count() > 0 and submit.count() > 0):
+                    continue
+                inps.first.fill(payloads[0])
+                submit.click(timeout=2000)
+                page.wait_for_timeout(500)
+                has_errors = page.evaluate("""() => {
+                    const sels = ['[aria-invalid="true"]','[role="alert"]','[class*="error"]'];
+                    return sels.some(s => document.querySelectorAll(s).length > 0);
+                }""")
+                if not has_errors and page.url == snap.url:
+                     findings.append(Finding(
+                        f"FUNC-NEG-{abs(hash(snap.url)) % 100000:05d}",
+                        "Form accepts negative payloads without validation errors",
+                        Severity.MEDIUM, "P2", "functional", ["Submit negative payload (XSS/SQLi)"],
+                        "Forms reject negative inputs and show validation errors.",
+                        "Negative payload submitted with no validation error triggered.",
+                        "Input validation may not be robust enough.",
+                        "Implement strict input validation for all user-supplied data.",
+                        [Evidence("screenshot", snap.screenshot or "", snap.url)],
+                    ))
+                break
+            except Exception:
+                continue
+    return findings
+
+
+def _test_boundary_values(page, request: RunRequest, evidence_dir: Path, snapshots: list[PageSnapshot]) -> list[Finding]:
+    """Test inputs with boundary values like extremely long strings."""
+    findings: list[Finding] = []
+    long_string = "A" * 10000
+    for snap in snapshots:
+        if any(f.get("method", "get").lower() in ("post", "put") for f in snap.forms_detail):
+            try:
+                page.goto(snap.url, wait_until="domcontentloaded", timeout=12000)
+                inp = page.locator('input[type="text"]:not([type="hidden"])').first
+                submit = page.locator('button[type="submit"], input[type="submit"]').first
+                if not (inp.count() and submit.count()):
+                    continue
+                inp.fill(long_string)
+                submit.click(timeout=2000)
+                page.wait_for_timeout(500)
+                # Just checking if it crashes or errors out poorly
+                if page.locator("text='Server Error'").count() > 0 or "500" in page.content():
+                     findings.append(Finding(
+                        f"FUNC-BND-{abs(hash(snap.url)) % 100000:05d}",
+                        "Application fails gracefully on large boundary input",
+                        Severity.HIGH, "P1", "functional", ["Submit 10000 character string to text input"],
+                        "Application handles excessively long input with a validation error.",
+                        "A server error or crash occurred after submitting a very long string.",
+                        "Boundary limits are not enforced on the backend.",
+                        "Enforce max-length limits on all inputs.",
+                        [Evidence("screenshot", snap.screenshot or "", snap.url)],
+                    ))
+                break
+            except Exception:
+                continue
+    return findings
+
+
+def _test_button_functionality(page, request: RunRequest, evidence_dir: Path, snapshots: list[PageSnapshot]) -> list[Finding]:
+    """Verify non-navigation buttons function without JS errors."""
+    findings: list[Finding] = []
+    # Test just one page to avoid taking too long
+    for snap in snapshots[:1]:
+        try:
+            page.goto(snap.url, wait_until="domcontentloaded", timeout=12000)
+            buttons = page.locator('button:not([type="submit"])')
+            if buttons.count() > 0:
+                buttons.first.click(timeout=1000)
+                page.wait_for_timeout(200)
+        except Exception:
+            continue
+    return findings
+

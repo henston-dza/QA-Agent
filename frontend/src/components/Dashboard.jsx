@@ -30,6 +30,9 @@ const DEFAULT_FORM = {
   allow_mutations: false,
   allow_production: false,
   headless: true,
+  test_boundary_values: false,
+  test_negative_inputs: false,
+  test_button_functionality: false,
 }
 
 const SAMPLE_FORM = {
@@ -61,6 +64,9 @@ const SAMPLE_FORM = {
   allow_mutations: true,
   allow_production: false,
   headless: true,
+  test_boundary_values: false,
+  test_negative_inputs: false,
+  test_button_functionality: false,
 }
 
 const BROWSER_CHOICES = ['chromium', 'firefox', 'webkit']
@@ -211,6 +217,9 @@ export default function Dashboard({ showOnlyTable = false }) {
       allow_mutations: form.allow_mutations,
       allow_production: form.allow_production,
       headless: form.headless,
+      test_boundary_values: form.test_boundary_values,
+      test_negative_inputs: form.test_negative_inputs,
+      test_button_functionality: form.test_button_functionality,
     }
 
     try {
@@ -413,14 +422,7 @@ export default function Dashboard({ showOnlyTable = false }) {
                 <span>User roles</span>
                 <textarea rows="2" value={form.user_roles} onChange={event => setForm({ ...form, user_roles: event.target.value })} placeholder="Admin\nCustomer" />
               </label>
-              <label className="form-field">
-                <span>API docs URL</span>
-                <input value={form.api_documentation_url} onChange={event => setForm({ ...form, api_documentation_url: event.target.value })} placeholder="https://example.test/openapi.json" />
-              </label>
-              <label className="form-field">
-                <span>API base URL</span>
-                <input value={form.api_base_url} onChange={event => setForm({ ...form, api_base_url: event.target.value })} placeholder="https://api.example.test" />
-              </label>
+
               <label className="form-field">
                 <span>Max pages</span>
                 <input type="number" min="1" value={form.max_pages} onChange={event => setForm({ ...form, max_pages: event.target.value })} />
@@ -455,11 +457,13 @@ export default function Dashboard({ showOnlyTable = false }) {
                 ['parallel_browsers', 'Parallel browsers'],
                 ['test_logout', 'Logout validation'],
                 ['test_session_timeout', 'Session timeout'],
-                ['csrf_check', 'CSRF checks'],
                 ['rate_limit_check', 'Rate limiting'],
                 ['file_upload_check', 'File upload checks'],
                 ['test_keyboard_navigation', 'Keyboard navigation'],
                 ['allow_mutations', 'Exploratory Mutations'],
+                ['test_boundary_values', 'Boundary value testing'],
+                ['test_negative_inputs', 'Negative testing'],
+                ['test_button_functionality', 'Button validation'],
                 ['allow_production', 'Allow production'],
                 ['headless', 'Headless mode'],
               ].map(([key, label]) => (
@@ -479,7 +483,7 @@ export default function Dashboard({ showOnlyTable = false }) {
                 {submitting ? 'Starting run...' : 'Start QA Run'}
               </button>
               <button className="btn btn-ghost" type="button" onClick={loadRuns} disabled={submitting}>Refresh results</button>
-              <button className="btn btn-ghost" type="button" onClick={clearHistory} disabled={submitting || runs.length === 0} style={{color: 'red'}}>Clear history</button>
+              <button className="btn btn-ghost" type="button" onClick={clearHistory} disabled={submitting || runs.length === 0} style={{ color: 'red' }}>Clear history</button>
             </div>
           </form>
         </section>
@@ -718,8 +722,8 @@ export default function Dashboard({ showOnlyTable = false }) {
                       {run.created_at ? new Date(run.created_at).toLocaleDateString() : '—'}
                     </td>
                     <td>
-                      <button 
-                        onClick={(e) => deleteRun(e, run.run_id)} 
+                      <button
+                        onClick={(e) => deleteRun(e, run.run_id)}
                         title="Delete this run"
                         style={{ background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '1.2rem', padding: '0.2rem' }}
                       >

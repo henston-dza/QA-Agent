@@ -33,19 +33,7 @@ const IconSchedule = () => (
   </svg>
 )
 
-const IconSettings = () => (
-  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-    <line x1="4" y1="21" x2="4" y2="14"></line>
-    <line x1="4" y1="10" x2="4" y2="3"></line>
-    <line x1="12" y1="21" x2="12" y2="12"></line>
-    <line x1="12" y1="8" x2="12" y2="3"></line>
-    <line x1="20" y1="21" x2="20" y2="16"></line>
-    <line x1="20" y1="12" x2="20" y2="3"></line>
-    <line x1="1" y1="14" x2="7" y2="14"></line>
-    <line x1="9" y1="8" x2="15" y2="8"></line>
-    <line x1="17" y1="16" x2="23" y2="16"></line>
-  </svg>
-)
+
 
 function Sidebar() {
   const [isDark, setIsDark] = useState(() => {
@@ -61,7 +49,7 @@ function Sidebar() {
     <aside className="sidebar">
       <div className="sidebar-logo">
         <div className="logo-icon"></div>
-        <span>Wise QA</span>
+        <span>Nexora QA</span>
       </div>
 
       <nav className="sidebar-nav">
@@ -74,9 +62,7 @@ function Sidebar() {
         <NavLink to="/schedule" className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`}>
           <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: '24px' }}><IconSchedule /></span> Schedule
         </NavLink>
-        <NavLink to="/settings" className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`}>
-          <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: '24px' }}><IconSettings /></span> Settings
-        </NavLink>
+
       </nav>
 
       <div className="sidebar-footer">
@@ -99,7 +85,7 @@ function Sidebar() {
 
 export default function App() {
   return (
-    <BrowserRouter>
+    <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
       <div className="shell">
         <Sidebar />
         <main className="main">
@@ -108,7 +94,7 @@ export default function App() {
             <Route path="/activity" element={<Dashboard showOnlyTable={true} />} />
             <Route path="/runs/:runId" element={<RunDetail />} />
             <Route path="/schedule" element={<Schedule />} />
-            <Route path="/settings" element={<div style={{ padding: '2rem' }}><h2>Settings</h2><p>Configure model settings and API keys.</p></div>} />
+
           </Routes>
         </main>
       </div>

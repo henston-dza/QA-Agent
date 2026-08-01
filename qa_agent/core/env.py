@@ -21,7 +21,7 @@ def _parse_env_line(line: str) -> tuple[str, str] | None:
 def load_environment(env_file: Path | None = None) -> Path | None:
     """Load a local .env file without overriding already-set environment vars."""
 
-    candidate = env_file or Path(__file__).resolve().parent.parent / ".env"
+    candidate = env_file or Path(__file__).resolve().parent.parent.parent / ".env"
     if not candidate.exists():
         return None
 

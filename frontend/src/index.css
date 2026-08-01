@@ -177,23 +177,45 @@ a {
   color: var(--text-secondary);
   font-size: 0.95rem;
   font-weight: 500;
-  transition: all 0.2s;
+  transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), background 0.3s ease, color 0.3s ease;
   cursor: pointer;
   border: none;
   background: transparent;
   width: 100%;
   text-align: left;
+  position: relative;
+  overflow: hidden;
+}
+
+.nav-link::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 0;
+  background: var(--accent-yellow);
+  transition: height 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  border-radius: 0 4px 4px 0;
 }
 
 .nav-link:hover {
   color: var(--text-primary);
   background: rgba(255, 255, 255, 0.03);
+  transform: translateX(4px);
+}
+.nav-link:hover::before {
+  height: 40%;
 }
 
 .nav-link.active {
   background: var(--bg-card);
   color: var(--text-primary);
   font-weight: 600;
+}
+.nav-link.active::before {
+  height: 60%;
 }
 
 .sidebar-footer {
@@ -378,9 +400,13 @@ input:checked + .toggle-slider:before {
   border-radius: 9999px;
   cursor: pointer;
   font-size: 0.9rem;
-  transition: all 0.2s;
+  transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1), background 0.3s ease, border-color 0.3s ease;
   border: 1px solid transparent;
   font-family: var(--font);
+}
+
+.btn:active {
+  transform: scale(0.96);
 }
 
 .btn-primary {
@@ -424,6 +450,12 @@ input:checked + .toggle-slider:before {
   flex-direction: column;
   justify-content: space-between;
   min-height: clamp(220px, 28vw, 290px);
+  transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.widget-card:hover {
+  transform: translateY(-4px);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.2);
 }
 
 /* The report format menu opens above its card and must not be clipped. */

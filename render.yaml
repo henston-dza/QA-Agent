@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: autonomous-qa-agent
+    env: docker
+    plan: free
+    region: ohio # Change based on your preference (e.g. oregon, frankfurt, singapore)
+    healthCheckPath: /api/runs
+    envVars:
+      - key: PORT
+        value: 8080
+      - key: QA_CORS_ORIGINS
+        value: "*"
+      - key: QA_OUTPUT_DIR
+        value: /app/artifacts
+      - key: QA_API_KEY
+        value: "" # Set this in the dashboard to secure your API
+    # disk:
+    #   name: qa-agent-data
+    #   mountPath: /app/artifacts
+    #   sizeGB: 1

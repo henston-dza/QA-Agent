@@ -116,6 +116,9 @@ class RunRequest:
     api_headers: dict[str, str] = field(default_factory=dict)
     baseline_version: str = "approved"
     approve_visual_baseline: bool = False
+    test_boundary_values: bool = False
+    test_negative_inputs: bool = False
+    test_button_functionality: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RunRequest":
@@ -210,6 +213,9 @@ class PageSnapshot:
     overlaps: list[dict] = field(default_factory=list)
     file_inputs: list[dict[str, str]] = field(default_factory=list)
     forms_detail: list[dict] = field(default_factory=list)
+    # Evidence screenshots: highlighted a11y issues and post-interaction captures
+    accessibility_screenshot: str | None = None
+    interaction_screenshots: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)

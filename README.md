@@ -1,4 +1,4 @@
-# Autonomous AI Software Testing Agent
+# Nexora QA
 
 A safety-first autonomous web-application testing platform. It uses an OpenAI Responses API reasoning layer when `OPENAI_API_KEY` is configured, and a deterministic local planner otherwise. It explores permitted targets with Playwright, collects evidence, runs authorized audits, and produces portable test reports.
 

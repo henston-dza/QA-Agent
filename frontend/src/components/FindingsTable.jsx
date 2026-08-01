@@ -5,6 +5,8 @@ const MODULES = ['all', 'accessibility', 'security', 'performance', 'functional'
 const SEVERITIES = ['all', 'Critical', 'High', 'Medium', 'Low', 'Informational']
 
 export default function FindingsTable({ findings = [] }) {
+  const stableFindings = useMemo(() => findings.map((f, idx) => ({ ...f, _uid: `${f.id}-${idx}` })), [findings])
+  
   const [query, setQuery] = useState('')
   const [severityFilter, setSeverityFilter] = useState('all')
   const [moduleFilter, setModuleFilter] = useState('all')
@@ -12,10 +14,10 @@ export default function FindingsTable({ findings = [] }) {
   const [sortDir, setSortDir] = useState('asc') // severity sort
 
   const filtered = useMemo(() => {
-    return findings
+    return stableFindings
       .filter(f => {
         const q = query.toLowerCase()
-        const matchesQ = !q || f.title.toLowerCase().includes(q) || f.id.toLowerCase().includes(q) || f.actual.toLowerCase().includes(q)
+        const matchesQ = !q || f.title.toLowerCase().includes(q) || f.id.toLowerCase().includes(q) || (f.actual && f.actual.toLowerCase().includes(q))
         const matchesSev = severityFilter === 'all' || f.severity === severityFilter
         const matchesMod = moduleFilter === 'all' || f.module === moduleFilter
         return matchesQ && matchesSev && matchesMod
@@ -24,13 +26,13 @@ export default function FindingsTable({ findings = [] }) {
         const diff = (SEV_ORDER[a.severity] ?? 5) - (SEV_ORDER[b.severity] ?? 5)
         return sortDir === 'asc' ? diff : -diff
       })
-  }, [findings, query, severityFilter, moduleFilter, sortDir])
+  }, [stableFindings, query, severityFilter, moduleFilter, sortDir])
 
   const counts = useMemo(() => {
     const c = {}
-    for (const f of findings) c[f.severity] = (c[f.severity] || 0) + 1
+    for (const f of stableFindings) c[f.severity] = (c[f.severity] || 0) + 1
     return c
-  }, [findings])
+  }, [stableFindings])
 
   if (!findings.length) return (
     <div className="empty-state">
@@ -92,18 +94,17 @@ export default function FindingsTable({ findings = [] }) {
             </tr>
           </thead>
           <tbody>
-            {filtered.map(f => (
-              <>
-                <tr key={f.id} style={{ cursor: 'pointer' }} onClick={() => setExpanded(e => e === f.id ? null : f.id)}>
-                  <td><code>{f.id}</code></td>
-                  <td><span className={`badge badge-${f.severity}`}>{f.severity}</span></td>
-                  <td><span style={{ background: 'var(--bg-elevated)', borderRadius: '.35rem', padding: '.15rem .5rem', fontSize: '.8rem', color: 'var(--text-secondary)' }}>{f.module}</span></td>
-                  <td style={{ color: 'var(--text-primary)', fontWeight: 500, maxWidth: '30ch' }}>{f.title}</td>
-                  <td><span style={{ color: f.priority === 'P1' ? 'var(--danger)' : 'var(--warning)', fontWeight: 600 }}>{f.priority}</span></td>
-                  <td style={{ color: 'var(--accent-hover)' }}>{expanded === f.id ? '▲' : '▼'}</td>
-                </tr>
-                {expanded === f.id && (
-                  <tr key={`${f.id}-expanded`}>
+            {filtered.flatMap((f, i) => [
+              <tr key={f._uid} style={{ cursor: 'pointer' }} onClick={() => setExpanded(e => e === f._uid ? null : f._uid)}>
+                <td><code>{f.id}</code></td>
+                <td><span className={`badge badge-${f.severity}`}>{f.severity}</span></td>
+                <td><span style={{ background: 'var(--bg-elevated)', borderRadius: '.35rem', padding: '.15rem .5rem', fontSize: '.8rem', color: 'var(--text-secondary)' }}>{f.module}</span></td>
+                <td style={{ color: 'var(--text-primary)', fontWeight: 500, maxWidth: '30ch' }}>{f.title}</td>
+                <td><span style={{ color: f.priority === 'P1' ? 'var(--danger)' : 'var(--warning)', fontWeight: 600 }}>{f.priority}</span></td>
+                <td style={{ color: 'var(--accent-hover)' }}>{expanded === f._uid ? '▲' : '▼'}</td>
+              </tr>,
+              ...(expanded === f._uid ? [
+              <tr key={`${f._uid}-expanded`}>
                     <td colSpan={6} style={{ padding: 0 }}>
                       <div style={{ padding: '1.25rem 1.5rem', background: 'var(--bg-elevated)', borderTop: '1px solid var(--bg-border)' }}>
                         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1.25rem', marginBottom: '1rem' }}>
@@ -135,9 +136,8 @@ export default function FindingsTable({ findings = [] }) {
                       </div>
                     </td>
                   </tr>
-                )}
-              </>
-            ))}
+                ] : [])
+            ])}
           </tbody>
         </table>
       </div>
