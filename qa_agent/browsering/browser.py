@@ -77,7 +77,7 @@ _DOM_EVAL = """() => {
         resources: performance.getEntriesByType('resource').map(x => x.name),
         memory: performance.memory ? performance.memory.usedJSHeapSize : 0,
         invalid: [...document.querySelectorAll('input,textarea,select')]
-                  .filter(e => !e.checkValidity()).map(e => e.name||e.id||e.type),
+                  .filter(e => typeof e.checkValidity === 'function' && !e.checkValidity()).map(e => e.name||e.id||e.type),
         navLinks: [...document.querySelectorAll(
             'nav a,[role=navigation] a,header nav a,.navbar a,.nav-menu a'
         )].map(a => a.href).filter(Boolean),
@@ -231,7 +231,10 @@ class PlaywrightBrowser:
                 )
             except BrowserUnavailable:
                 return [], []
-            except Exception:
+            except Exception as e:
+                import traceback
+                print(f"Exception in _run_browser: {e}")
+                traceback.print_exc()
                 return [], []
             finally:
                 ctx.close()
@@ -447,8 +450,58 @@ class PlaywrightBrowser:
                 if paint["name"] == "first-contentful-paint":
                     metrics["fcp_ms"] = float(paint["start"])
 
-            screenshot = evidence_dir / f"{browser_name}-page-{len(snapshots) + 1}.png"
+            page_idx = len(snapshots) + 1
+            screenshot = evidence_dir / f"{browser_name}-page-{page_idx}.png"
             page.screenshot(path=str(screenshot), full_page=True)
+
+            # ── Accessibility-highlighted screenshot ──────────────────────────
+            # Outline unlabelled inputs and missing-alt images with a visible
+            # red border so auditors can see the exact offending elements.
+            a11y_screenshot: str | None = None
+            try:
+                highlighted = page.evaluate("""
+                    () => {
+                        const markers = [];
+                        // Highlight inputs with no label / name / id
+                        document.querySelectorAll('input,textarea,select').forEach(el => {
+                            const id = el.id || '';
+                            const hasLabel = id
+                                ? Boolean(document.querySelector('label[for="' + CSS.escape(id) + '"]'))
+                                : false;
+                            if (!hasLabel && !el.name && !el.id &&
+                                    !['hidden','submit','button'].includes(el.type)) {
+                                el.style.outline = '3px solid red';
+                                el.style.outlineOffset = '2px';
+                                markers.push('input');
+                            }
+                        });
+                        // Highlight images with no alt text
+                        document.querySelectorAll('img').forEach(img => {
+                            if (!img.alt || !img.alt.trim()) {
+                                img.style.outline = '3px solid red';
+                                img.style.outlineOffset = '2px';
+                                markers.push('img');
+                            }
+                        });
+                        return markers.length;
+                    }
+                """)
+                if highlighted:
+                    a11y_ss_path = evidence_dir / f"{browser_name}-a11y-{page_idx}.png"
+                    page.screenshot(path=str(a11y_ss_path), full_page=True)
+                    a11y_screenshot = str(a11y_ss_path)
+                    # Remove highlights so they don't affect subsequent logic
+                    page.evaluate("""
+                        () => {
+                            document.querySelectorAll('input,textarea,select,img').forEach(el => {
+                                el.style.outline = '';
+                                el.style.outlineOffset = '';
+                            });
+                        }
+                    """)
+            except Exception:
+                pass
+
             axe = self._axe(page, request.axe_script_path)
             resource_apis = [
                 item for item in dom["resources"] if self._looks_like_api(item, "")
@@ -487,11 +540,15 @@ class PlaywrightBrowser:
                 dom.get("overlaps", []) if request.detect_overlaps else [],
                 dom.get("fileInputs", []),
                 dom.get("formsDetail", []),
+                a11y_screenshot,  # accessibility_screenshot
             )
             snapshots.append(snap)
 
             old_err = len(console_errors)
             old_fail = len(failed_requests)
+
+            # Determine if this is the login page
+            is_login_page = url == canonical_url(request.url)
 
             should_skip = self._should_skip_page(
                 page,
@@ -503,7 +560,11 @@ class PlaywrightBrowser:
 
             # Active security probes (SQLi, XSS)
             if request.security_authorized and request.allow_active_security_probes and not is_login_page:
-                self._active_security_probe(page, url, console_errors)
+                probe_shots = self._active_security_probe(
+                    page, url, console_errors, evidence_dir, browser_name, page_idx
+                )
+                if probe_shots:
+                    snap.interaction_screenshots.extend(probe_shots)
 
             # Exploratory: negative / boundary inputs
             if request.allow_mutations and not is_login_page:
@@ -537,10 +598,23 @@ class PlaywrightBrowser:
                 except Exception:
                     pass
 
-            if len(console_errors) > old_err:
-                snap.console_errors.extend(console_errors[old_err:])
-            if len(failed_requests) > old_fail:
-                snap.failed_requests.extend(failed_requests[old_fail:])
+            new_console = console_errors[old_err:]
+            new_failed = failed_requests[old_fail:]
+            if new_console:
+                snap.console_errors.extend(new_console)
+            if new_failed:
+                snap.failed_requests.extend(new_failed)
+
+            # ── Post-interaction screenshot ───────────────────────────────────
+            # If any new errors were captured during probes / mutations, take a
+            # screenshot of the page in its post-interaction state as evidence.
+            if new_console or new_failed:
+                try:
+                    post_ss_path = evidence_dir / f"{browser_name}-post-{page_idx}.png"
+                    page.screenshot(path=str(post_ss_path), full_page=True)
+                    snap.interaction_screenshots.append(str(post_ss_path))
+                except Exception:
+                    pass
 
             if depth < request.max_depth:
                 queue.extend(
@@ -603,7 +677,19 @@ class PlaywrightBrowser:
         return (has_password_input and has_identity_field) or (has_login_signal and has_password_input) or url_is_auth
 
     @staticmethod
-    def _active_security_probe(page, url: str, console_errors: list[str]) -> None:
+    def _active_security_probe(
+        page,
+        url: str,
+        console_errors: list[str],
+        evidence_dir: Path | None = None,
+        browser_name: str = "chromium",
+        page_idx: int = 0,
+    ) -> list[str]:
+        """Run SQLi / XSS probes and capture a targeted screenshot on every hit.
+
+        Returns a list of absolute paths to screenshots taken during probing.
+        """
+        captured: list[str] = []
         try:
             inputs = page.locator('input:not([type="hidden"]), textarea')
             count = inputs.count()
@@ -611,30 +697,76 @@ class PlaywrightBrowser:
                 inp = inputs.nth(i)
                 if not (inp.is_visible() and inp.is_enabled()):
                     continue
-                # SQL injection
+
+                # ── SQL Injection ────────────────────────────────────────────
                 sqli = "' OR '1'='1"
                 inp.fill(sqli)
-                page.wait_for_timeout(100)
+                page.wait_for_timeout(150)
                 content = page.content().lower()
-                for sig in ["sql syntax", "mysql_fetch", "sqlite3",
-                            "postgresql query failed", "ora-00933", "unclosed quotation mark",
-                            "sql server"]:
+                for sig in [
+                    "sql syntax", "mysql_fetch", "sqlite3",
+                    "postgresql query failed", "ora-00933",
+                    "unclosed quotation mark", "sql server",
+                ]:
                     if sig in content:
                         console_errors.append(
                             f"SECURITY_VULN_SQLI: SQL Injection on input with payload "
                             f"'{sqli}'. Matched DB error signature: {sig}"
                         )
+                        # Highlight the vulnerable input and screenshot it
+                        if evidence_dir:
+                            try:
+                                page.evaluate(
+                                    "el => { el.style.outline='4px solid red';"
+                                    " el.style.boxShadow='0 0 8px red'; }",
+                                    inp.element_handle(),
+                                )
+                                ss_path = str(
+                                    evidence_dir
+                                    / f"{browser_name}-sqli-input{i}-page{page_idx}.png"
+                                )
+                                page.screenshot(path=ss_path, full_page=True)
+                                captured.append(ss_path)
+                                # Remove highlight
+                                page.evaluate(
+                                    "el => { el.style.outline=''; el.style.boxShadow=''; }",
+                                    inp.element_handle(),
+                                )
+                            except Exception:
+                                pass
                         break
-                # XSS
+
+                # ── XSS ─────────────────────────────────────────────────────
                 xss = "<script>console.warn('QA_XSS')</script>"
                 inp.fill(xss)
-                page.wait_for_timeout(100)
+                page.wait_for_timeout(150)
                 if xss in page.content():
                     console_errors.append(
                         f"SECURITY_VULN_XSS: Reflected XSS with payload '{xss}'"
                     )
+                    # Highlight the vulnerable input and screenshot it
+                    if evidence_dir:
+                        try:
+                            page.evaluate(
+                                "el => { el.style.outline='4px solid orange';"
+                                " el.style.boxShadow='0 0 8px orange'; }",
+                                inp.element_handle(),
+                            )
+                            ss_path = str(
+                                evidence_dir
+                                / f"{browser_name}-xss-input{i}-page{page_idx}.png"
+                            )
+                            page.screenshot(path=ss_path, full_page=True)
+                            captured.append(ss_path)
+                            page.evaluate(
+                                "el => { el.style.outline=''; el.style.boxShadow=''; }",
+                                inp.element_handle(),
+                            )
+                        except Exception:
+                            pass
         except Exception:
             pass
+        return captured
 
     @staticmethod
     def _negative_input_test(page) -> None:

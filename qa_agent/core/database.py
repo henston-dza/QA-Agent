@@ -44,8 +44,18 @@ def _init(conn, ph: str) -> None:
     )""")
     c.execute(f"""CREATE TABLE IF NOT EXISTS pages (
         run_id TEXT, url TEXT, title TEXT, status INTEGER, browser TEXT,
-        metrics_json TEXT, screenshot TEXT, dark_screenshot TEXT
+        metrics_json TEXT, screenshot TEXT, dark_screenshot TEXT,
+        accessibility_screenshot TEXT, interaction_screenshots_json TEXT
     )""")
+    # Migrate existing databases that lack the new columns (safe no-op if they exist)
+    for col, default in [
+        ("accessibility_screenshot", "NULL"),
+        ("interaction_screenshots_json", "'[]'"),
+    ]:
+        try:
+            c.execute(f"ALTER TABLE pages ADD COLUMN {col} TEXT DEFAULT {default}")
+        except Exception:
+            pass  # Column already exists
     c.execute(f"""CREATE TABLE IF NOT EXISTS test_cases (
         run_id TEXT, id TEXT, title TEXT, category TEXT, priority TEXT,
         PRIMARY KEY (run_id, id)
@@ -79,10 +89,12 @@ def save_run(result: RunResult, db_url: str | None = None) -> None:
             )
         for p in result.pages:
             c.execute(
-                f"INSERT INTO pages (run_id,url,title,status,browser,metrics_json,screenshot,dark_screenshot)"
-                f" VALUES ({ph},{ph},{ph},{ph},{ph},{ph},{ph},{ph})",
+                f"INSERT INTO pages (run_id,url,title,status,browser,metrics_json,screenshot,dark_screenshot,"
+                f"accessibility_screenshot,interaction_screenshots_json)"
+                f" VALUES ({ph},{ph},{ph},{ph},{ph},{ph},{ph},{ph},{ph},{ph})",
                 (result.run_id, p.url, p.title, p.status, p.browser,
-                 json.dumps(p.metrics), p.screenshot, p.dark_screenshot),
+                 json.dumps(p.metrics), p.screenshot, p.dark_screenshot,
+                 p.accessibility_screenshot, json.dumps(p.interaction_screenshots)),
             )
         for tc in result.test_cases:
             c.execute(

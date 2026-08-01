@@ -80,6 +80,7 @@ export default function ChatInterface({ runId }) {
           <input
             className="chat-input"
             id="chat-input"
+            name="chat-input"
             type="text"
             placeholder="Ask about this run…"
             value={input}
