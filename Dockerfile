@@ -1,5 +1,5 @@
 # Use Playwright's official Python image which includes all browser dependencies
-FROM mcr.microsoft.com/playwright/python:v1.45.0-jammy
+FROM mcr.microsoft.com/playwright/python:v1.55.0-noble
 
 # Set environment variables
 ENV PYTHONUNBUFFERED=1
