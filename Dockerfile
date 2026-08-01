@@ -1,43 +1,41 @@
-# Use Playwright's official Python image which includes all browser dependencies
+# Playwright image with Python 3.11+
 FROM mcr.microsoft.com/playwright/python:v1.55.0-noble
 
-# Set environment variables
+# Environment variables
 ENV PYTHONUNBUFFERED=1
 ENV PORT=8080
 ENV QA_OUTPUT_DIR=/app/artifacts
 ENV NODE_VERSION=20.x
 
-# Install Node.js for building the frontend
+# Install Node.js
 RUN apt-get update && apt-get install -y curl \
     && curl -fsSL https://deb.nodesource.com/setup_${NODE_VERSION} | bash - \
     && apt-get install -y nodejs \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
+# Set working directory
 WORKDIR /app
 
-# Copy python dependencies
-COPY pyproject.toml requirements.txt ./
-
-# Install python dependencies
-RUN pip install --no-cache-dir -e '.[full]'
-
-# Copy frontend source and build it
-COPY frontend/package.json frontend/package-lock.json* frontend/pnpm-lock.yaml* frontend/
-WORKDIR /app/frontend
-RUN npm install
-COPY frontend/ ./
-RUN npm run build
-
-# Go back to app directory and copy the rest of the source
-WORKDIR /app
+# Copy the entire project
 COPY . .
 
-# Ensure artifacts directory exists
+# Install Python package and dependencies
+RUN pip install --no-cache-dir -e ".[full]"
+
+# Build the frontend
+WORKDIR /app/frontend
+RUN npm install
+RUN npm run build
+
+# Return to app directory
+WORKDIR /app
+
+# Create artifacts directory
 RUN mkdir -p /app/artifacts
 
-# Expose the port
+# Expose port
 EXPOSE 8080
 
-# Run the QA agent server
+# Start the application
 CMD ["qa-agent", "serve", "--host", "0.0.0.0", "--port", "8080"]
