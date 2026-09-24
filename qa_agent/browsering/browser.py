@@ -5,6 +5,7 @@ import random
 import re
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urldefrag, urljoin
@@ -329,7 +330,21 @@ class PlaywrightBrowser:
             selector,
             name="username" if "user" in selector or "email" in selector else "password",
         )
-        locator = LocatorHealer().locate(page, hint)
+        # Ensure a healing events list exists on the page so callers can collect them
+        try:
+            if not hasattr(page, "_healing_events"):
+                page._healing_events = []
+        except Exception:
+            pass
+
+        def _on_heal(evt: dict) -> None:
+            try:
+                evt.setdefault("page", getattr(page, "url", ""))
+                page._healing_events.append(evt)
+            except Exception:
+                pass
+
+        locator = LocatorHealer().locate(page, hint, on_heal=_on_heal)
         if locator:
             locator.fill(value)
             return locator
@@ -542,6 +557,12 @@ class PlaywrightBrowser:
                 dom.get("formsDetail", []),
                 a11y_screenshot,  # accessibility_screenshot
             )
+            if not hasattr(page, "_healing_events"):
+                page._healing_events = []
+            if not hasattr(page, "_action_history"):
+                page._action_history = []
+            snap.healing_events = list(getattr(page, "_healing_events", []) or [])
+            snap.action_history = list(getattr(page, "_action_history", []) or [])
             snapshots.append(snap)
 
             old_err = len(console_errors)
@@ -568,11 +589,37 @@ class PlaywrightBrowser:
 
             # Exploratory: negative / boundary inputs
             if request.allow_mutations and not is_login_page:
-                self._negative_input_test(page)
+                try:
+                    if not hasattr(page, "_action_history"):
+                        page._action_history = []
+
+                    def _neg_decision(evt: dict):
+                        try:
+                            page._action_history.append(evt)
+                            snap.action_history.append(evt)
+                        except Exception:
+                            pass
+
+                    self._negative_input_test(page, on_decision=_neg_decision)
+                except Exception:
+                    pass
 
             # Exploratory: mutation (button clicks)
             if request.allow_mutations and not is_login_page:
-                self._mutation_test(page)
+                try:
+                    if not hasattr(page, "_action_history"):
+                        page._action_history = []
+
+                    def _mut_decision(evt: dict):
+                        try:
+                            page._action_history.append(evt)
+                            snap.action_history.append(evt)
+                        except Exception:
+                            pass
+
+                    self._mutation_test(page, on_decision=_mut_decision)
+                except Exception:
+                    pass
 
             # Exploratory: back/forward, reload, new tab
             if random.random() < 0.25:
@@ -727,6 +774,21 @@ class PlaywrightBrowser:
                                 )
                                 page.screenshot(path=ss_path, full_page=True)
                                 captured.append(ss_path)
+                                # record decision event for probe hit
+                                try:
+                                    if hasattr(page, "_healing_events") and page._healing_events is not None:
+                                        page._healing_events.append({
+                                            "action": "security_probe_sqli",
+                                            "page": url,
+                                            "target": inp.get_attribute("name") if hasattr(inp, 'get_attribute') else '',
+                                            "reason": "Active SQLi probe matched DB error signature",
+                                            "confidence": 0.8,
+                                            "risk": "high",
+                                            "result": sig,
+                                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                                        })
+                                except Exception:
+                                    pass
                                 # Remove highlight
                                 page.evaluate(
                                     "el => { el.style.outline=''; el.style.boxShadow=''; }",
@@ -758,6 +820,21 @@ class PlaywrightBrowser:
                             )
                             page.screenshot(path=ss_path, full_page=True)
                             captured.append(ss_path)
+                            # record decision event for probe hit
+                            try:
+                                if hasattr(page, "_healing_events") and page._healing_events is not None:
+                                    page._healing_events.append({
+                                        "action": "security_probe_xss",
+                                        "page": url,
+                                        "target": inp.get_attribute("name") if hasattr(inp, 'get_attribute') else '',
+                                        "reason": "Active XSS probe reflected payload",
+                                        "confidence": 0.8,
+                                        "risk": "high",
+                                        "result": "reflected",
+                                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                                    })
+                            except Exception:
+                                pass
                             page.evaluate(
                                 "el => { el.style.outline=''; el.style.boxShadow=''; }",
                                 inp.element_handle(),
@@ -770,6 +847,11 @@ class PlaywrightBrowser:
 
     @staticmethod
     def _negative_input_test(page) -> None:
+        # Deprecated signature kept for compatibility.
+        return None
+
+    @staticmethod
+    def _negative_input_test(page, on_decision=None) -> None:
         try:
             inputs = page.locator('input:not([type="hidden"]), textarea, select')
             for i in range(min(inputs.count(), 5)):
@@ -777,24 +859,86 @@ class PlaywrightBrowser:
                 if not (inp.is_visible() and inp.is_enabled()):
                     continue
                 t = inp.get_attribute("type") or "text"
+                val = None
                 if t in ("number", "range"):
-                    inp.fill("-99999")
+                    val = "-99999"
+                    inp.fill(val)
                 elif t == "email":
-                    inp.fill("invalid-email-address")
+                    val = "invalid-email-address"
+                    inp.fill(val)
                 else:
-                    inp.fill("A" * 1000)
+                    val = "A" * 1000
+                    inp.fill(val)
+                try:
+                    if on_decision:
+                        if not hasattr(page, "_action_history"):
+                            page._action_history = []
+                        evt = {
+                            "action": "negative_input",
+                            "page": getattr(page, 'url', ''),
+                            "target": inp.get_attribute('name') if hasattr(inp, 'get_attribute') else '',
+                            "reason": "boundary/negative input test",
+                            "confidence": 0.6,
+                            "risk": "medium",
+                            "result": val,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                        }
+                        page._action_history.append(evt)
+                        on_decision(evt)
+                except Exception:
+                    pass
         except Exception:
             pass
 
     @staticmethod
     def _mutation_test(page) -> None:
+        # Deprecated signature kept for compatibility.
+        return None
+
+    @staticmethod
+    def _mutation_test(page, on_decision=None) -> None:
         try:
             buttons = page.locator('button, [role="button"]')
             for b in range(min(buttons.count(), 3)):
                 btn = buttons.nth(b)
                 if btn.is_visible() and btn.is_enabled():
-                    btn.click(timeout=1000)
-                    page.wait_for_timeout(100)
+                    try:
+                        btn.click(timeout=1000)
+                        page.wait_for_timeout(100)
+                        if on_decision:
+                            if not hasattr(page, "_action_history"):
+                                page._action_history = []
+                            evt = {
+                                "action": "click",
+                                "page": getattr(page, 'url', ''),
+                                "target": f"button_index_{b}",
+                                "reason": "exploratory click",
+                                "confidence": 0.7,
+                                "risk": "low",
+                                "result": "clicked",
+                                "timestamp": datetime.now(timezone.utc).isoformat(),
+                            }
+                            page._action_history.append(evt)
+                            on_decision(evt)
+                    except Exception:
+                        if on_decision:
+                            try:
+                                if not hasattr(page, "_action_history"):
+                                    page._action_history = []
+                                evt = {
+                                    "action": "click",
+                                    "page": getattr(page, 'url', ''),
+                                    "target": f"button_index_{b}",
+                                    "reason": "exploratory click",
+                                    "confidence": 0.2,
+                                    "risk": "low",
+                                    "result": "failed",
+                                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                                }
+                                page._action_history.append(evt)
+                                on_decision(evt)
+                            except Exception:
+                                pass
         except Exception:
             pass
 

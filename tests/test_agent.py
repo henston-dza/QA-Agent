@@ -1,10 +1,14 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from qa_agent.agent import AutonomousTestingAgent
+from qa_agent.logic.reasoning import HeuristicReasoner
 from qa_agent.browsering.browser import PlaywrightBrowser
+from qa_agent.core.target_url import TargetUrlConfigurationError, resolve_target_url, validate_target_url
 from qa_agent.models import PageSnapshot, RunRequest
 from qa_agent.planner import create_test_plan
 from qa_agent.safety import SafetyError, validate_scope
@@ -190,6 +194,16 @@ class AgentTests(unittest.TestCase):
         self.assertIn("node1", graph)
         self.assertIn("node2", graph)
 
+    def test_functional_issue_screenshot_is_generated_for_findings(self):
+        from qa_agent.testing.functional import _capture_issue_screenshot
+        with tempfile.TemporaryDirectory() as tmp:
+            class FakePage:
+                def screenshot(self, path, full_page=True):
+                    Path(path).write_bytes(b"png")
+            captured = _capture_issue_screenshot(FakePage(), Path(tmp), "logout")
+            self.assertTrue(Path(captured).exists())
+            self.assertIn("logout", Path(captured).name)
+
     def test_heuristic_chat_fallback(self):
         from qa_agent.chat import _heuristic_chat_fallback
         report_data = {
@@ -203,6 +217,83 @@ class AgentTests(unittest.TestCase):
         self.assertIn("Crash on click", resp2)
         resp3 = _heuristic_chat_fallback(report_data, "Compare with yesterday")
         self.assertIn("New Findings: 1", resp3)
+
+    def test_ai_configuration_openai_provider_uses_openai(self):
+        from qa_agent.core.env import read_ai_config
+        with patch.dict(os.environ, {"AI_PROVIDER": "openai", "AI_MODEL": "gpt-5.6", "AI_API_KEY": "test-openai-key"}, clear=True):
+            config = read_ai_config()
+            self.assertEqual(config.provider, "openai")
+            self.assertEqual(config.model, "gpt-5.6")
+            self.assertEqual(config.api_key, "test-openai-key")
+
+    def test_ai_configuration_openai_fallback_uses_openai_key(self):
+        from qa_agent.core.env import read_ai_config
+        with patch.dict(os.environ, {"AI_PROVIDER": "openai", "OPENAI_API_KEY": "legacy-openai-key"}, clear=True):
+            config = read_ai_config()
+            self.assertEqual(config.provider, "openai")
+            self.assertEqual(config.api_key, "legacy-openai-key")
+
+    def test_ai_configuration_anthropic_provider(self):
+        from qa_agent.core.env import read_ai_config
+        with patch.dict(os.environ, {"AI_PROVIDER": "anthropic", "AI_MODEL": "claude-sonnet", "ANTHROPIC_API_KEY": "test-anthropic-key"}, clear=True):
+            config = read_ai_config()
+            self.assertEqual(config.provider, "anthropic")
+            self.assertEqual(config.model, "claude-sonnet")
+            self.assertEqual(config.api_key, "test-anthropic-key")
+
+    def test_ai_configuration_google_provider(self):
+        from qa_agent.core.env import read_ai_config
+        with patch.dict(os.environ, {"AI_PROVIDER": "google", "AI_MODEL": "gemini-2.5-pro", "GOOGLE_API_KEY": "test-google-key"}, clear=True):
+            config = read_ai_config()
+            self.assertEqual(config.provider, "google")
+            self.assertEqual(config.model, "gemini-2.5-pro")
+            self.assertEqual(config.api_key, "test-google-key")
+
+    def test_ai_configuration_openai_compatible_provider(self):
+        from qa_agent.core.env import read_ai_config
+        with patch.dict(os.environ, {"AI_PROVIDER": "openai_compatible", "AI_MODEL": "provider/model-name", "AI_API_KEY": "test-compatible-key", "AI_BASE_URL": "https://example.com/v1"}, clear=True):
+            config = read_ai_config()
+            self.assertEqual(config.provider, "openai_compatible")
+            self.assertEqual(config.model, "provider/model-name")
+            self.assertEqual(config.api_key, "test-compatible-key")
+            self.assertEqual(config.base_url, "https://example.com/v1")
+
+    def test_ai_configuration_missing_key_uses_heuristic(self):
+        from qa_agent.logic.reasoning import configured_reasoner
+        with patch.dict(os.environ, {"AI_PROVIDER": "openai", "AI_MODEL": "gpt-5.6"}, clear=True):
+            reasoner = configured_reasoner(None)
+            self.assertIsInstance(reasoner, HeuristicReasoner)
+
+
+class QaTargetUrlTests(unittest.TestCase):
+
+    def test_valid_qa_target_url(self):
+        resolved = validate_target_url("https://qa.example.org")
+        self.assertEqual(resolved, "https://qa.example.org")
+
+    def test_missing_qa_target_url(self):
+        with self.assertRaises(TargetUrlConfigurationError):
+            resolve_target_url("", "")
+
+    def test_invalid_qa_target_url(self):
+        with self.assertRaises(TargetUrlConfigurationError):
+            validate_target_url("ftp://qa.example.org")
+
+    def test_manual_workflow_dispatch_url_overrides_secret(self):
+        resolved = resolve_target_url("https://manual.qa.example", "https://secret.qa.example")
+        self.assertEqual(resolved, "https://manual.qa.example")
+
+    def test_secret_used_when_manual_url_absent(self):
+        resolved = resolve_target_url("", "https://secret.qa.example")
+        self.assertEqual(resolved, "https://secret.qa.example")
+
+    def test_no_fallback_to_example_test(self):
+        with self.assertRaises(TargetUrlConfigurationError):
+            resolve_target_url(None, None)
+
+    def test_run_request_requires_valid_http_url(self):
+        with self.assertRaises(TargetUrlConfigurationError):
+            RunRequest(url="not-a-url")
 
 
 # ---------------------------------------------------------------------------
@@ -269,17 +360,19 @@ class NewFeatureTests(unittest.TestCase):
     # ── audits.py ──────────────────────────────────────────────────────────
 
     def test_csrf_check_detects_missing_token(self):
-        from qa_agent.audits import check_csrf_protection
+        from qa_agent.testing.audits import check_csrf_protection
+        req = RunRequest(url="https://x.test")
         snap = PageSnapshot("https://x.test", "X", 200, [], 1, 0, [], [], [], False, "en")
         snap.forms_detail = [{"action": "/login", "method": "post", "has_csrf_token": False, "input_count": 2}]
-        findings = check_csrf_protection([snap])
-        self.assertTrue(any("CSRF" in f.title for f in findings))
+        findings = check_csrf_protection(req, [snap])
+        self.assertTrue(any("CSRF" in f.id or "SEC-002" in f.id for f in findings))
 
     def test_csrf_check_passes_with_token(self):
-        from qa_agent.audits import check_csrf_protection
+        from qa_agent.testing.audits import check_csrf_protection
+        req = RunRequest(url="https://x.test")
         snap = PageSnapshot("https://x.test", "X", 200, [], 1, 0, [], [], [], False, "en")
         snap.forms_detail = [{"action": "/login", "method": "post", "has_csrf_token": True, "input_count": 2}]
-        self.assertEqual(check_csrf_protection([snap]), [])
+        self.assertEqual(check_csrf_protection(req, [snap]), [])
 
     def test_file_upload_check_no_accept_is_flagged(self):
         from qa_agent.audits import check_file_upload_security

@@ -48,7 +48,12 @@ qa-nightly:
     - |
       python - <<'EOF'
       import json, os
-      url = os.environ.get("QA_TARGET_URL", "https://example.test")
+      from qa_agent.core.target_url import TargetUrlConfigurationError, validate_target_url
+
+      try:
+          url = validate_target_url(os.environ.get("QA_TARGET_URL"), source="QA_TARGET_URL")
+      except TargetUrlConfigurationError as exc:
+          raise SystemExit(f"QA target URL configuration error: {exc}")
       req = {
         "url": url,
         "application_name": "GitLab Nightly QA",
@@ -112,7 +117,12 @@ qa-mr-smoke:
     - |
       python - <<'EOF'
       import json, os
-      url = os.environ.get("QA_TARGET_URL", "https://example.test")
+      from qa_agent.core.target_url import TargetUrlConfigurationError, validate_target_url
+
+      try:
+          url = validate_target_url(os.environ.get("QA_TARGET_URL"), source="QA_TARGET_URL")
+      except TargetUrlConfigurationError as exc:
+          raise SystemExit(f"QA target URL configuration error: {exc}")
       req = {
         "url": url,
         "application_name": "GitLab MR Smoke",

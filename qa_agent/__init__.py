@@ -9,6 +9,7 @@ _ALIAS_TARGETS = {
     "agent": "qa_agent.orchestration.agent",
     "api": "qa_agent.testing.api",
     "audits": "qa_agent.testing.audits",
+    "authorization": "qa_agent.testing.authorization",
     "browser": "qa_agent.browsering.browser",
     "chat": "qa_agent.exports.chat",
     "database": "qa_agent.core.database",

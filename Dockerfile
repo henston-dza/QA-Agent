@@ -1,5 +1,5 @@
 # Use Playwright's official Python image which includes all browser dependencies
-FROM mcr.microsoft.com/playwright/python:v1.45.0-jammy
+FROM mcr.microsoft.com/playwright/python:v1.55.0-noble
 
 # Set environment variables
 ENV PYTHONUNBUFFERED=1
@@ -18,9 +18,11 @@ WORKDIR /app
 
 # Copy python dependencies
 COPY pyproject.toml requirements.txt ./
+COPY qa_agent ./qa_agent
 
 # Install python dependencies
 RUN pip install --no-cache-dir -e '.[full]'
+RUN python -m playwright install chromium
 
 # Copy frontend source and build it
 COPY frontend/package.json frontend/package-lock.json* frontend/pnpm-lock.yaml* frontend/

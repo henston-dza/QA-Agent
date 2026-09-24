@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [ main ]
   deployment_status:
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: QA or UAT target URL
+        required: false
+        default: ''
+        type: string
 
 jobs:
   qa_run:
@@ -28,14 +35,44 @@ jobs:
         python -m playwright install chromium
 
     - name: Run unit tests
-      run: python tests/test_agent.py
+      run: python -m pytest tests/test_agent.py tests/test_package_layout.py
+
+    - name: Build run request
+      env:
+        DISPATCH_TARGET_URL: ${{ inputs.target_url }}
+        QA_TARGET_URL: ${{ secrets.QA_TARGET_URL }}
+      run: |
+        python - <<'EOF'
+        import json
+        import os
+        from qa_agent.core.target_url import TargetUrlConfigurationError, resolve_target_url
+
+        try:
+            url = resolve_target_url(
+                os.environ.get("DISPATCH_TARGET_URL"),
+                os.environ.get("QA_TARGET_URL"),
+            )
+        except TargetUrlConfigurationError as exc:
+            print(f"::error title=QA target URL configuration error::{exc}")
+            raise SystemExit(1)
+
+        print(f"::add-mask::{url}")
+        request = {
+            "url": url,
+            "application_name": "Web Application Smoke Run",
+            "environment": "QA",
+            "security_authorized": True,
+            "allow_active_security_probes": False,
+        }
+        with open("request.json", "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(request, indent=2))
+        print("request.json generated with a validated QA target URL.")
+        EOF
 
     - name: Run Autonomous QA Agent
       env:
         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       run: |
-        # Create a sample request file
-        echo '{"url": "https://example.test", "application_name": "Web Application Smoke Run", "environment": "QA", "security_authorized": true, "allow_active_security_probes": false}' > request.json
         qa-agent run request.json --output artifacts
 
     - name: Upload QA Run Artifacts

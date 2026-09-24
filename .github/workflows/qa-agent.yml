@@ -19,10 +19,6 @@ on:
         default: ''
         type: string
 
-env:
-  # Override in repo/environment secrets for production use
-  DEFAULT_TARGET_URL: ${{ vars.QA_TARGET_URL || 'https://example.test' }}
-
 jobs:
   qa-nightly:
     name: Autonomous QA Run
@@ -49,17 +45,31 @@ jobs:
           python -m playwright install --with-deps chromium
 
       - name: Run unit tests
-        run: python tests/test_agent.py
+        run: python -m pytest tests/test_agent.py tests/test_package_layout.py
 
       # ── 4. Build request.json ──────────────────────────────────────────────
       - name: Build run request
         env:
-          TARGET_URL: ${{ inputs.target_url || env.DEFAULT_TARGET_URL }}
+          DISPATCH_TARGET_URL: ${{ inputs.target_url }}
+          QA_TARGET_URL: ${{ secrets.QA_TARGET_URL }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           python - <<'EOF'
-          import json, os
-          url = os.environ.get("TARGET_URL", "https://example.test")
+          import json
+          import os
+          from qa_agent.core.target_url import TargetUrlConfigurationError, resolve_target_url
+
+          try:
+              url = resolve_target_url(
+                  os.environ.get("DISPATCH_TARGET_URL"),
+                  os.environ.get("QA_TARGET_URL"),
+              )
+          except TargetUrlConfigurationError as exc:
+              print(f"::error title=QA target URL configuration error::{exc}")
+              raise SystemExit(1)
+
+          # Mask in case downstream tooling prints env content.
+          print(f"::add-mask::{url}")
           req = {
             "url": url,
             "application_name": "Nightly QA Run",
@@ -74,8 +84,9 @@ jobs:
             "test_logout": True,
             "test_session_timeout": True,
           }
-          open("request.json", "w").write(json.dumps(req, indent=2))
-          print("Request:", json.dumps(req, indent=2))
+          with open("request.json", "w", encoding="utf-8") as handle:
+              handle.write(json.dumps(req, indent=2))
+          print("request.json generated with a validated QA target URL.")
           EOF
 
       # ── 5. Run QA Agent ────────────────────────────────────────────────────

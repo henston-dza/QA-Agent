@@ -1,0 +1,9 @@
+.git
+.env
+artifacts
+qa_agent_runs.sqlite
+frontend/dist
+frontend/node_modules
+__pycache__
+*.pyc
+.pytest_cache

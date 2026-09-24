@@ -382,7 +382,7 @@ export default function Dashboard({ showOnlyTable = false }) {
             <div className="form-grid">
               <label className="form-field">
                 <span>Application URL</span>
-                <input required value={form.url} onChange={event => setForm({ ...form, url: event.target.value })} placeholder="https://example.test" />
+                <input required value={form.url} onChange={event => setForm({ ...form, url: event.target.value })} placeholder="https://your-qa-target.example" />
               </label>
               <label className="form-field">
                 <span>Application name</span>

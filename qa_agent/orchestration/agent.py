@@ -14,15 +14,19 @@ from qa_agent.logic.risk import assess_risk
 from qa_agent.logic.safety import safety_check
 from qa_agent.testing.api import api_smoke_test
 from qa_agent.testing.audits import audit_pages, compute_accessibility_score
+from qa_agent.testing.authorization import run_authorization_tests
 from qa_agent.testing.functional import run_functional_tests
 from qa_agent.testing.load import run_k6_smoke
 from qa_agent.testing.performance import performance_findings
+from qa_agent.testing.sensitive_data_probe import probe_sensitive_data
+from qa_agent.testing.sqli_probe import probe_sqli
 from qa_agent.testing.verification import verify_database
 from qa_agent.testing.visual import compare_against_baseline
+from qa_agent.testing.xss_probe import probe_xss
 from qa_agent.browsering.browser import BrowserUnavailable
 
 
-def run(request: RunRequest, output_dir: str = "artifacts") -> RunResult:
+def run(request: RunRequest, output_dir: str = "artifacts", browser: Any = None) -> RunResult:
     result = RunResult(request=request, output_dir=output_dir, status="running")
     evidence_dir = result.artifact_dir / "evidence"
     evidence_dir.mkdir(parents=True, exist_ok=True)
@@ -41,13 +45,34 @@ def run(request: RunRequest, output_dir: str = "artifacts") -> RunResult:
         reasoner = configured_reasoner(enriched)
 
         # ── 2. Browser discovery ─────────────────────────────────────────────────
-        import qa_agent.browser as browser_module
-        PlaywrightBrowser = browser_module.PlaywrightBrowser
-        browser = PlaywrightBrowser()
+        if browser is None:
+            import qa_agent.browser as browser_module
+            PlaywrightBrowser = browser_module.PlaywrightBrowser
+            browser = PlaywrightBrowser()
 
         try:
             result.pages = browser.explore(enriched, evidence_dir)
             result.flow_graph = browser.flow_graph
+            # Attach AI metadata from request, if present
+            try:
+                result.ai_metadata = getattr(enriched, 'ai_metadata', None) or {}
+            except Exception:
+                result.ai_metadata = {}
+            # Collect any healing events attached to page objects during exploration
+            for p in result.pages:
+                try:
+                    # page objects may have _healing_events appended during exploration
+                    if hasattr(p, 'healing_events') and not p.healing_events:
+                        # some browser code attached events to the underlying page object
+                        pass
+                except Exception:
+                    pass
+            # Aggregate decision events and healing events from snapshots
+            for snap in result.pages:
+                if getattr(snap, 'healing_events', None):
+                    result.healing_events.extend(snap.healing_events)
+                if getattr(snap, 'action_history', None):
+                    result.decision_events.extend(snap.action_history)
         except BrowserUnavailable as exc:
             result.notes.append(str(exc))
             result.status = "error"
@@ -83,6 +108,12 @@ def run(request: RunRequest, output_dir: str = "artifacts") -> RunResult:
         result.findings.extend(
             run_functional_tests(enriched, result.pages, evidence_dir)
         )
+
+        # ── 9b. Authorization testing (role comparison, direct URL, API authz) ──
+        result.findings.extend(
+            run_authorization_tests(enriched, result.pages, evidence_dir)
+        )
+
         result.findings.extend(verify_database(enriched))
 
         # Give the selected reasoning provider a chance to improve evidence-based triage.
@@ -184,13 +215,4 @@ class AutonomousTestingAgent:
         self._browser = browser
 
     def run(self, request: RunRequest, output_dir: str = "artifacts") -> RunResult:
-        if self._browser is not None:
-            # Inject the fake/custom browser for testing
-            import qa_agent.browser as _bmod
-            _orig = _bmod.PlaywrightBrowser
-            _bmod.PlaywrightBrowser = lambda: self._browser  # type: ignore
-            try:
-                return run(request, output_dir)
-            finally:
-                _bmod.PlaywrightBrowser = _orig
-        return run(request, output_dir)
+        return run(request, output_dir, browser=self._browser)

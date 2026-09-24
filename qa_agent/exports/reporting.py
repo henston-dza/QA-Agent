@@ -83,17 +83,46 @@ def _html_report(result: RunResult) -> str:
         for p in result.pages
     )
 
+    # Executive summary metrics
+    critical = sum(1 for f in result.findings if f.severity.value == "Critical")
+    high = sum(1 for f in result.findings if f.severity.value == "High")
+    medium = sum(1 for f in result.findings if f.severity.value == "Medium")
+    low = sum(1 for f in result.findings if f.severity.value == "Low")
+    info = sum(1 for f in result.findings if f.severity.value == "Informational")
+    risk = result.risk_assessment or {}
+    risk_score = risk.get("score", 0)
+    ai_summary = getattr(result, "ai_metadata", {}) or {}
+    decision_count = len(getattr(result, "decision_events", []) or [])
+    healing_count = len(getattr(result, "healing_events", []) or [])
+    successful_heals = sum(1 for h in getattr(result, "healing_events", []) if h.get("success") is True)
+    rejected_heals = sum(1 for h in getattr(result, "healing_events", []) if h.get("success") is False)
+
     mermaid_graph = _generate_mermaid_graph(result)
     metrics = result.metrics
     avg_load = metrics.get("average_load_ms", 0)
     avg_lcp = sum(p.metrics.get("lcp_ms", 0) for p in result.pages) / max(1, len(result.pages))
     avg_tti = sum(p.metrics.get("tti_ms", 0) for p in result.pages) / max(1, len(result.pages))
-    risk = result.risk_assessment or {}
     evidence_html = "".join(
         f"<details><summary>{html.escape(f.id)} — {html.escape(f.title)}</summary>" +
         "".join(f"<p><b>{html.escape(e.kind)}</b>: {html.escape(e.path or e.detail)}</p>" for e in f.evidence) +
         "</details>" for f in result.findings
     ) or "<p>No evidence attachments.</p>"
+
+    # Decision summaries
+    decisions_html = "<p>No decisions recorded.</p>"
+    if getattr(result, 'decision_events', None):
+        lines = []
+        for d in result.decision_events[-50:]:
+            lines.append(f"<li>{html.escape(d.get('timestamp', ''))} - {html.escape(d.get('action',''))}: {html.escape(d.get('reason',''))} (confidence={d.get('confidence')})</li>")
+        decisions_html = "<ul>" + "".join(lines) + "</ul>"
+
+    # Healing events
+    healing_html = "<p>No healing events recorded.</p>"
+    if getattr(result, 'healing_events', None):
+        lines = []
+        for h in result.healing_events[-50:]:
+            lines.append(f"<li>{html.escape(h.get('timestamp',''))} - {html.escape(h.get('strategy',''))}: {html.escape(h.get('original_locator',''))} → {html.escape(str(h.get('healed_locator','')))} (success={h.get('success')}, confidence={h.get('confidence')})</li>")
+        healing_html = "<ul>" + "".join(lines) + "</ul>"
 
     return f"""<!doctype html><html lang='en'><head><meta charset='utf-8'>
 <title>QA Report {html.escape(result.run_id)}</title>
@@ -131,12 +160,51 @@ img{{border-radius:.5rem;margin:.25rem;box-shadow:0 2px 8px rgba(0,0,0,.5)}}
   <div class='card'><strong>{len(result.pages)}</strong><span>Pages explored</span></div>
   <div class='card'><strong>{len(result.test_cases)}</strong><span>Planned checks</span></div>
   <div class='card'><strong>{len(result.findings)}</strong><span>Findings</span></div>
+  <div class='card'><strong>{critical}</strong><span>Critical</span></div>
+  <div class='card'><strong>{high}</strong><span>High</span></div>
+  <div class='card'><strong>{medium}</strong><span>Medium</span></div>
+  <div class='card'><strong>{low}</strong><span>Low</span></div>
+  <div class='card'><strong>{info}</strong><span>Informational</span></div>
   <div class='card'><strong>{avg_load:.0f} ms</strong><span>Avg page load</span></div>
   <div class='card'><strong>{avg_lcp:.0f} ms</strong><span>Avg LCP</span></div>
   <div class='card'><strong>{avg_tti:.0f} ms</strong><span>Avg TTI</span></div>
   <div class='card'><strong>{result.accessibility_score:.0f}/100</strong><span>A11y score <span class='badge'>{wcag}</span></span></div>
-  <div class='card'><strong>{html.escape(str(risk.get('level', 'Low')))}</strong><span>Risk score {html.escape(str(risk.get('score', 0)))}</span></div>
+  <div class='card'><strong>{html.escape(str(risk.get('level', 'Low')))}</strong><span>Risk score {html.escape(str(risk_score))}</span></div>
 </div>
+
+<h2>Executive Summary</h2>
+<div class='metrics-grid'>
+  <div class='card'><strong>{len(result.test_cases)}</strong><span>Total Tests</span></div>
+  <div class='card'><strong>{len(result.test_cases) - len(result.findings)}</strong><span>Passed</span></div>
+  <div class='card'><strong>{sum(1 for f in result.findings if f.is_bug and f.severity in {f.severity.CRITICAL, f.severity.HIGH})}</strong><span>Failed</span></div>
+  <div class='card'><strong>{sum(1 for n in result.notes if 'blocked' in n.lower())}</strong><span>Blocked</span></div>
+  <div class='card'><strong>{len(result.findings)}</strong><span>Total Findings</span></div>
+  <div class='card'><strong>{risk_score}</strong><span>Risk Score</span></div>
+  <div class='card'><strong>{result.metrics.get('run_duration_s', 0):.1f}s</strong><span>Execution Duration</span></div>
+  <div class='card'><strong>{len(result.pages)}</strong><span>Coverage</span></div>
+</div>
+
+<h2>AI Summary</h2>
+<ul>
+  <li>Provider: {html.escape(str(ai_summary.get('provider', 'heuristic')))}</li>
+  <li>Model: {html.escape(str(ai_summary.get('model', 'n/a')))}</li>
+  <li>Reasoning mode: {html.escape(str(ai_summary.get('reasoning_mode', 'heuristic')))}</li>
+  <li>Fallback used: {html.escape(str(ai_summary.get('fallback_used', False)))}</li>
+  <li>Autonomous decisions: {decision_count}</li>
+  <li>Healing attempts: {healing_count}</li>
+  <li>Successful healing: {successful_heals}</li>
+  <li>Rejected healing: {rejected_heals}</li>
+</ul>
+
+<h2>Risk Summary</h2>
+<ul>
+  <li>Highest-risk modules: {html.escape(', '.join(sorted({f.module for f in result.findings})[:5]) or 'n/a')}</li>
+  <li>Highest-risk workflows: {html.escape(', '.join(sorted({t.id for t in result.test_cases})[:5]) or 'n/a')}</li>
+  <li>Security risk: {html.escape(str(risk.get('security_risk', 'low')))}</li>
+  <li>Performance risk: {html.escape(str(risk.get('performance_risk', 'low')))}</li>
+  <li>Accessibility risk: {html.escape(str(risk.get('accessibility_risk', 'low')))}</li>
+  <li>Visual regression risk: {html.escape(str(risk.get('visual_risk', 'low')))}</li>
+</ul>
 
 <h2>Findings</h2>
 <table><thead><tr><th>ID</th><th>Severity</th><th>Module</th><th>Title</th><th>Actual result</th></tr></thead>
@@ -155,6 +223,10 @@ img{{border-radius:.5rem;margin:.25rem;box-shadow:0 2px 8px rgba(0,0,0,.5)}}
 <h2>Risk Assessment</h2>
 <p>{html.escape(json.dumps(risk))}</p>
 <h2>Evidence</h2>{evidence_html}
+<h2>Decision Summaries (recent)</h2>
+{decisions_html}
+<h2>Healing Events (recent)</h2>
+{healing_html}
 </body></html>"""
 
 

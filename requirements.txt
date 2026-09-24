@@ -10,6 +10,7 @@ Pillow>=10.0
 # Web server
 fastapi>=0.111
 uvicorn>=0.29
+python-dotenv>=1.0
 
 # Database support
 psycopg2-binary>=2.9

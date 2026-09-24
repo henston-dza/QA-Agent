@@ -77,7 +77,10 @@ def main() -> None:
     if args.keyboard_nav:       data["test_keyboard_navigation"] = True
     if args.db_url:             data["db_url"] = args.db_url
 
-    request = RunRequest.from_dict(data)
+    try:
+        request = RunRequest.from_dict(data)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid run request: {exc}") from exc
     result = AutonomousTestingAgent().run(request, args.output)
     print(json.dumps({
         "run_id": result.run_id,

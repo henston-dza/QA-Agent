@@ -28,7 +28,7 @@ The agent never guesses privileged credentials, workflows, or database schema. A
 ```json
 {
   "api_headers": {"Authorization": "Bearer <test-token>"},
-  "role_accounts": [{"role": "admin", "credentials": {"username": "admin@example.test", "password": "..."}, "api_headers": {"Authorization": "Bearer <admin-token>"}}],
+  "role_accounts": [{"role": "admin", "credentials": {"username": "admin@qa.local", "password": "..."}, "api_headers": {"Authorization": "Bearer <admin-token>"}}],
   "workflow_definitions": [{"name": "Create user", "destructive": true, "steps": [{"action": "goto", "url": "https://app.test/users/new"}, {"action": "fill", "selector": "#name", "value": "QA user"}, {"action": "click", "selector": "button[type=submit]"}, {"action": "expect_text", "expected_text": "User created"}]}],
   "database_verifications": [{"connection_url": "sqlite:///C:/qa/app.db", "query": "SELECT status FROM users WHERE name='QA user'", "expected_value": "active"}],
   "baseline_version": "release-1.2",
@@ -48,13 +48,22 @@ python -m pip install -e ".[browser,visual]"
 python -m playwright install chromium
 ```
 
+On managed Windows systems where execution under `%LOCALAPPDATA%\\ms-playwright` is blocked, keep the browser cache beside the installed Playwright package:
+
+```powershell
+$env:PLAYWRIGHT_BROWSERS_PATH = "0"
+python -m playwright install chromium
+```
+
+Set the same environment variable before running the agent. This does not disable Windows security protections; it places the existing Playwright browser binaries in a writable, permitted location.
+
 If you prefer a minimal setup for local development, the requirements file covers the core Python dependencies; the editable install adds the CLI entry point and browser extras.
 
 Create `request.json`:
 
 ```json
 {
-  "url": "https://example.test",
+  "url": "https://your-qa-target.example",
   "application_name": "Example Store",
   "description": "Customers browse products, add them to a cart, and check out.",
   "environment": "QA",
@@ -65,6 +74,10 @@ Create `request.json`:
   "max_pages": 12
 }
 ```
+
+For CI-driven autonomous runs (GitHub Actions), configure the repository or environment secret `QA_TARGET_URL`. Manual workflow dispatch can override it with a `target_url` input.
+
+For local execution, set `QA_TARGET_URL` in your local `.env` file (see `.env.example`) or provide the URL directly in `request.json`.
 
 Supported Playwright browsers are currently `chromium`, `firefox`, and `webkit`.
 

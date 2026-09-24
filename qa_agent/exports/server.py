@@ -224,9 +224,12 @@ if _HAS_FASTAPI:
         from qa_agent.core.models import RunRequest
         from qa_agent.orchestration.agent import run as agent_run
         import asyncio, concurrent.futures
+        try:
+            req = RunRequest.from_dict(body)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         request_file = _request_json_path()
         request_file.write_text(json.dumps(body, indent=2), encoding="utf-8")
-        req = RunRequest.from_dict(body)
         loop = asyncio.get_event_loop()
         with concurrent.futures.ThreadPoolExecutor() as pool:
             result = await loop.run_in_executor(pool, agent_run, req, str(_find_output_dir()))
@@ -240,7 +243,7 @@ if _HAS_FASTAPI:
     async def create_schedule(body: dict, _: None = Depends(_authorize)):
         try:
             return _scheduler().add(body["request"], int(body["every_minutes"]), str(body.get("name", "Scheduled QA")))
-        except (KeyError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/schedules/{schedule_id}", summary="Remove a QA schedule")

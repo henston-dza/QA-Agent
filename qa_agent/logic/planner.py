@@ -37,12 +37,23 @@ def _rule_expected(rule: str) -> str:
 
 def create_test_plan(request: RunRequest) -> list[TestCase]:
     tests = [
-        TestCase("AUTH-001", "Validate login experience", "functional", "high", ["Open the application", "Inspect sign-in controls"], "Login controls are present and usable."),
         TestCase("NAV-001", "Discover and validate navigation", "functional", "high", ["Open each discovered same-origin page", "Record response and title"], "Navigation pages load without client or server errors."),
         TestCase("A11Y-001", "Audit baseline accessibility", "accessibility", "medium", ["Inspect semantic elements and interactive controls"], "Images, inputs, document language, and page landmarks meet baseline requirements."),
         TestCase("PERF-001", "Measure browser performance", "performance", "medium", ["Load each discovered page", "Collect browser timing metrics"], "Core pages meet configured performance expectations."),
         TestCase("VIS-001", "Capture visual evidence", "visual", "medium", ["Capture each discovered page"], "Pages render without obvious browser-level failures."),
     ]
+    if request.credentials and request.credentials.username and request.credentials.password:
+        tests.extend([
+            TestCase("AUTH-001", "Valid Login", "security", "critical", ["Open login page", "Enter valid credentials", "Submit"], "Login succeeds and redirects to protected area."),
+            TestCase("AUTH-002", "Invalid Username", "security", "high", ["Open login page", "Enter invalid username", "Submit"], "Login fails with clear error message."),
+            TestCase("AUTH-003", "Invalid Password", "security", "high", ["Open login page", "Enter invalid password", "Submit"], "Login fails with clear error message."),
+            TestCase("AUTH-004", "Empty Credentials", "security", "high", ["Open login page", "Submit empty credentials"], "Login is prevented and form validation triggers."),
+            TestCase("AUTH-005", "Protected Resource", "security", "high", ["Attempt to access protected page without session"], "Access is denied and redirects to login."),
+            TestCase("SESSION-001", "Session Cookie Security", "security", "medium", ["Inspect authentication cookies"], "Session cookies use Secure, HttpOnly, and SameSite attributes."),
+            TestCase("SESSION-002", "Logout Invalidation", "security", "critical", ["Login", "Logout", "Attempt to use old session via back/refresh/direct navigation"], "Session is completely invalidated."),
+            TestCase("SESSION-003", "Session Timeout", "security", "high", ["Login", "Wait for session timeout", "Verify session ends"], "Session ends after inactivity."),
+            TestCase("SESSION-004", "Protected Resource After Expiration", "security", "high", ["Wait for session timeout", "Attempt to access protected resource"], "Access is denied after timeout."),
+        ])
     for index, workflow in enumerate(request.expected_workflows, start=1):
         tests.append(TestCase(
             f"FLOW-{index:03}",
@@ -64,7 +75,36 @@ def create_test_plan(request: RunRequest) -> list[TestCase]:
             destructive=not request.allow_mutations,
         ))
     if request.security_authorized:
-        tests.append(TestCase("SEC-001", "Check security response headers", "security", "medium", ["Inspect HTTP response headers"], "Security headers are present where applicable."))
+        tests.append(TestCase("SEC-001", "Authentication Rate Limiting", "security", "high", ["Attempt multiple failed logins"], "Application enforces rate limiting on authentication endpoints."))
+        tests.append(TestCase("SEC-002", "CSRF Protection", "security", "high", ["Inspect forms for CSRF tokens", "Test active mutation with missing/invalid tokens"], "State-changing forms require valid CSRF tokens."))
+        tests.append(TestCase("SEC-003", "XSS Detection", "security", "high", ["Identify text inputs", "Analyze reflection behavior", "Check for unescaped marker payloads in response and DOM"], "User input is properly sanitized and encoded before reflection in HTML output."))
+        tests.append(TestCase("SEC-004", "SQL Injection Detection", "security", "high", ["Identify text inputs", "Analyze response for database error signatures", "Assess confidence based on error patterns"], "Database queries use parameterized statements; no SQL syntax errors are exposed to users."))
+        tests.append(TestCase("SEC-005", "Security Headers Audit", "security", "medium", ["Inspect response headers for CSP, HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, X-Frame-Options", "Check cache-control for authenticated pages"], "All recommended security headers are present and correctly configured."))
+        tests.append(TestCase("SEC-006", "Sensitive Data Exposure", "security", "high", ["Scan URLs for JWTs, session IDs, API keys", "Inspect DOM for passwords and credentials", "Check response headers for sensitive data leaks"], "Sensitive data is not exposed in URLs, DOM, or response headers."))
+    if request.security_authorized and len(request.role_accounts) >= 2:
+        role_names = ", ".join(a.role for a in request.role_accounts[:5])
+        tests.extend([
+            TestCase(
+                "AUTHZ-001", "Role Authorization Comparison", "authorization", "critical",
+                [f"Authenticate as each role ({role_names})", "Discover accessible pages per role", "Compare privileges across roles"],
+                "Each role has appropriate access limited to its authorization scope.",
+            ),
+            TestCase(
+                "AUTHZ-002", "Direct Privileged Route Access", "authorization", "critical",
+                ["Login as privileged role", "Identify protected routes", "Logout", "Login as lower-privileged role", "Navigate directly to privileged URL", "Record status, redirect, and authorization response"],
+                "Lower-privileged roles are denied access to privileged routes via 401, 403, redirect, or application denial.",
+            ),
+            TestCase(
+                "AUTHZ-003", "Privileged Function Access", "authorization", "high",
+                ["Login as lower-privileged role", "Navigate to shared pages", "Check for visible admin/privileged UI elements", "Attempt privileged actions"],
+                "Privileged UI controls and actions are hidden from and inaccessible to lower-privileged roles.",
+            ),
+            TestCase(
+                "AUTHZ-004", "API Authorization", "authorization", "critical",
+                ["Test unauthenticated API access", "Test invalid authentication", "Test valid authentication per role", "Test lower-privileged role accessing privileged endpoints"],
+                "API endpoints enforce authentication and role-based authorization.",
+            ),
+        ])
     return configured_reasoner(request).plan(request, tests)
 
 

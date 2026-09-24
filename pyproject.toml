@@ -7,7 +7,9 @@ name = "autonomous-ai-testing-agent"
 version = "0.2.0"
 description = "Safety-first autonomous web testing agent"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "python-dotenv>=1.0"
+]
 
 [project.optional-dependencies]
 browser = ["playwright>=1.45"]

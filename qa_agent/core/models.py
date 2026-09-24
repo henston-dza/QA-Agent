@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from qa_agent.core.target_url import validate_target_url
+
 
 class Severity(str, Enum):
     CRITICAL = "Critical"
@@ -114,11 +116,21 @@ class RunRequest:
     workflow_definitions: list[WorkflowDefinition] = field(default_factory=list)
     database_verifications: list[DatabaseVerification] = field(default_factory=list)
     api_headers: dict[str, str] = field(default_factory=dict)
+    ai_metadata: dict[str, Any] = field(default_factory=dict)
     baseline_version: str = "approved"
     approve_visual_baseline: bool = False
     test_boundary_values: bool = False
     test_negative_inputs: bool = False
     test_button_functionality: bool = False
+    inferred_workflows: list[str] = field(default_factory=list)
+    zap_proxy: str | None = None
+    locator_confidence_threshold: float = 0.2
+    max_actions: int = 50
+    responsive_comparison: bool = False
+    timeout_seconds: int = 300
+
+    def __post_init__(self) -> None:
+        self.url = validate_target_url(self.url, source="RunRequest.url")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RunRequest":
@@ -170,21 +182,6 @@ class Evidence:
 
 
 @dataclass(slots=True)
-class Finding:
-    id: str
-    title: str
-    severity: Severity
-    priority: str
-    module: str
-    steps_to_reproduce: list[str]
-    expected: str
-    actual: str
-    suggested_root_cause: str
-    suggested_fix: str
-    evidence: list[Evidence] = field(default_factory=list)
-
-
-@dataclass(slots=True)
 class PageSnapshot:
     url: str
     title: str
@@ -216,6 +213,32 @@ class PageSnapshot:
     # Evidence screenshots: highlighted a11y issues and post-interaction captures
     accessibility_screenshot: str | None = None
     interaction_screenshots: list[str] = field(default_factory=list)
+    healing_events: list[dict[str, object]] = field(default_factory=list)
+    # Action history: list of concise action records performed on this page
+    action_history: list[dict[str, object]] = field(default_factory=list)
+    # New fields for telemetry
+    decision_events: list[dict[str, object]] = field(default_factory=list)
+    exploration_state: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class Finding:
+    id: str
+    title: str
+    severity: Severity
+    priority: str
+    module: str
+    steps_to_reproduce: list[str]
+    expected: str
+    actual: str
+    suggested_root_cause: str
+    suggested_fix: str
+    evidence: list[Evidence] = field(default_factory=list)
+    is_bug: bool = True
+    confidence: float = 0.0
+    category: str = ""
+    classification: str = ""
+    reason: str = ""
 
 
 @dataclass(slots=True)
@@ -230,6 +253,9 @@ class RunResult:
     metrics: dict[str, float] = field(default_factory=dict)
     regression: dict[str, str] = field(default_factory=dict)
     flow_graph: list[list[str]] = field(default_factory=list)
+    healing_events: list[dict[str, object]] = field(default_factory=list)
+    decision_events: list[dict[str, object]] = field(default_factory=list)
+    ai_metadata: dict[str, Any] = field(default_factory=dict)
     output_dir: str = ""
     accessibility_score: float = 0.0
     risk_assessment: dict[str, Any] = field(default_factory=dict)
@@ -238,6 +264,13 @@ class RunResult:
         payload = asdict(self)
         payload["request"]["credentials"]["username"] = "[REDACTED]"
         payload["request"]["credentials"]["password"] = "[REDACTED]"
+        # Attach AI metadata without keys
+        try:
+            ai_meta = getattr(self, 'ai_metadata', None)
+            if ai_meta:
+                payload['ai_metadata'] = {k: v for k, v in ai_meta.items() if k != 'api_key'}
+        except Exception:
+            pass
         return payload
 
     @property

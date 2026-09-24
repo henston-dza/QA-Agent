@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from qa_agent.core.target_url import validate_target_url
+
 
 class RunScheduler:
     def __init__(self, path: str = "qa_schedules.json") -> None:
@@ -17,7 +19,12 @@ class RunScheduler:
         except (OSError, json.JSONDecodeError): return []
 
     def add(self, request: dict, every_minutes: int, name: str = "Scheduled QA") -> dict:
-        if every_minutes < 5: raise ValueError("Schedules must run at least five minutes apart.")
+        if every_minutes < 5:
+            raise ValueError("Schedules must run at least five minutes apart.")
+        if not isinstance(request, dict):
+            raise ValueError("Schedule request must be a JSON object.")
+        request_url = request.get("url")
+        request["url"] = validate_target_url(request_url, source="Schedule request url")
         item = {"id": uuid4().hex[:12], "name": name, "request": request, "every_minutes": every_minutes, "next_run": time.time() + every_minutes * 60, "enabled": True}
         with self._lock:
             data = self.list(); data.append(item); self._write(data)
