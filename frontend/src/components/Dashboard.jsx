@@ -152,11 +152,15 @@ export default function Dashboard({ showOnlyTable = false }) {
   const totalRuns = runs.length
   const completedRuns = runs.filter(run => run.status === 'completed').length
   const failedRuns = runs.filter(run => run.status === 'error').length
-  const pendingRuns = Math.max(totalRuns - completedRuns - failedRuns, 0)
+  const blockedRuns = runs.filter(run => run.status === 'blocked').length
+  const pendingRuns = runs.filter(run => run.status === 'queued' || run.status === 'running' || (!['completed', 'error', 'blocked'].includes(run.status))).length
   const totalFindings = runs.reduce((acc, run) => acc + (run.findings_count || 0), 0)
-  const avgScore = runs.length
-    ? Math.round(runs.reduce((acc, run) => acc + (run.accessibility_score || 0), 0) / runs.length)
-    : 0
+  const assessedScores = runs
+    .map(run => run.accessibility_score)
+    .filter(score => score !== null && score !== undefined && typeof score === 'number')
+  const avgScore = assessedScores.length
+    ? Math.round(assessedScores.reduce((acc, score) => acc + score, 0) / assessedScores.length)
+    : null
 
   const filteredRuns = useMemo(() => {
     const term = searchQuery.toLowerCase()
@@ -590,7 +594,7 @@ export default function Dashboard({ showOnlyTable = false }) {
           </div>
 
           <div className="value-row">
-            <div className="big-value">{avgScore || '—'}%</div>
+            <div className="big-value">{avgScore !== null ? `${avgScore}%` : '—'}</div>
             <div style={{ fontSize: '0.8rem', textAlign: 'right', opacity: 0.8 }}>
               <strong>Avg score</strong>
               <br />across all runs
@@ -611,6 +615,7 @@ export default function Dashboard({ showOnlyTable = false }) {
 
           <div className="roi-subtext">
             <span>Failed: {failedRuns}</span>
+            <span>Blocked: {blockedRuns}</span>
             <span>Pending: {pendingRuns}</span>
           </div>
 
@@ -716,7 +721,9 @@ export default function Dashboard({ showOnlyTable = false }) {
                       {run.findings_count ?? 0} findings
                     </td>
                     <td style={{ fontWeight: 700 }}>
-                      {run.accessibility_score ? `${Math.round(run.accessibility_score)}%` : '—'}
+                      {run.accessibility_score !== null && run.accessibility_score !== undefined && typeof run.accessibility_score === 'number'
+                        ? `${Math.round(run.accessibility_score)}%`
+                        : '—'}
                     </td>
                     <td>
                       {run.created_at ? new Date(run.created_at).toLocaleDateString() : '—'}

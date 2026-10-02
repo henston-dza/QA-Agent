@@ -3,26 +3,30 @@ const WCAG_META = {
   AA:  { color: '#6366f1', desc: 'Good — meets WCAG 2.1 AA (the common legal requirement).' },
   A:   { color: '#f59e0b', desc: 'Partial — meets only WCAG 2.1 A (minimum level).' },
   'Needs Work': { color: '#ef4444', desc: 'Below WCAG 2.1 A — significant accessibility barriers present.' },
+  'N/A': { color: '#64748b', desc: 'Not assessed — accessibility testing was blocked or target application was unavailable.' },
 }
 
 function wcagLevel(score) {
+  if (score === null || score === undefined || typeof score !== 'number') return 'N/A'
   if (score >= 95) return 'AAA'
   if (score >= 80) return 'AA'
   if (score >= 60) return 'A'
   return 'Needs Work'
 }
 
-export default function AccessibilityScore({ score = 0, findings = [], pages = [] }) {
+export default function AccessibilityScore({ score = null, findings = [], pages = [] }) {
+  const isAssessed = score !== null && score !== undefined && typeof score === 'number'
   const level = wcagLevel(score)
-  const meta = WCAG_META[level]
+  const meta = WCAG_META[level] || WCAG_META['N/A']
   const a11yFindings = findings.filter(f => f.module === 'accessibility')
   const hasNav = pages.some(p => p.nav_links && p.nav_links.length > 0)
-  const allHaveLang = pages.every(p => p.language)
+  const allHaveLang = pages.length > 0 && pages.every(p => p.language)
   const missingAlt = findings.some(f => f.title.includes('alternative text'))
   const missingLabel = findings.some(f => f.title.includes('label'))
 
   const circumference = 2 * Math.PI * 54
-  const dashOffset = circumference * (1 - score / 100)
+  const numericScore = isAssessed ? score : 0
+  const dashOffset = circumference * (1 - numericScore / 100)
 
   return (
     <div>
@@ -38,16 +42,18 @@ export default function AccessibilityScore({ score = 0, findings = [], pages = [
               stroke={meta.color}
               strokeWidth="10"
               strokeDasharray={circumference}
-              strokeDashoffset={dashOffset}
+              strokeDashoffset={isAssessed ? dashOffset : circumference}
               strokeLinecap="round"
               transform="rotate(-90 60 60)"
               style={{ transition: 'stroke-dashoffset 1s ease' }}
             />
-            <text x="60" y="55" textAnchor="middle" fontSize="22" fontWeight="700" fill={meta.color}>{score.toFixed(0)}</text>
-            <text x="60" y="72" textAnchor="middle" fontSize="10" fill="var(--text-muted)">/100</text>
+            <text x="60" y={isAssessed ? "55" : "66"} textAnchor="middle" fontSize={isAssessed ? "22" : "19"} fontWeight="700" fill={meta.color}>
+              {isAssessed ? score.toFixed(0) : 'N/A'}
+            </text>
+            {isAssessed && <text x="60" y="72" textAnchor="middle" fontSize="10" fill="var(--text-muted)">/100</text>}
           </svg>
           <div style={{ marginTop: '.5rem', display: 'inline-block', background: meta.color + '22', color: meta.color, borderRadius: '9999px', padding: '.25rem .9rem', fontWeight: 700, fontSize: '.9rem' }}>
-            WCAG {level}
+            {level === 'N/A' ? 'N/A — Blocked' : `WCAG ${level}`}
           </div>
         </div>
 

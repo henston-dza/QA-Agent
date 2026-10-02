@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from qa_agent.core.database import save_run
-from qa_agent.core.models import RunRequest, RunResult
+from qa_agent.core.models import Evidence, Finding, RunRequest, RunResult, Severity
 from qa_agent.exports.history import compare_with_previous
 from qa_agent.exports.reporting import write_reports
 from qa_agent.logic.planner import create_test_plan
@@ -77,6 +77,61 @@ def run(request: RunRequest, output_dir: str = "artifacts", browser: Any = None)
             result.notes.append(str(exc))
             result.status = "error"
             write_reports(result)
+            return result
+
+        # ── 2b. Target availability gate ──────────────────────────────────────────
+        entry_page = result.pages[0] if result.pages else None
+        target_status = entry_page.status if entry_page else None
+        is_unavailable = (
+            not result.pages
+            or target_status is None
+            or (isinstance(target_status, int) and (target_status < 200 or target_status >= 400))
+        )
+
+        if is_unavailable:
+            status_desc = f"HTTP {target_status}" if target_status else "No usable HTTP response"
+            severity = Severity.HIGH if (target_status and target_status < 500) else Severity.CRITICAL
+            availability_finding = Finding(
+                id=f"NAV-{target_status or 'ERR'}",
+                title=f"Target Application Unavailable ({status_desc})",
+                severity=severity,
+                priority="P1",
+                module="navigation",
+                steps_to_reproduce=[f"Navigate to {enriched.url}"],
+                expected="The target application responds with HTTP 200 OK and valid application content.",
+                actual=f"Received {status_desc} from {enriched.url}.",
+                suggested_root_cause=f"The application server is unavailable, returned an error response ({status_desc}), or could not establish a usable page.",
+                suggested_fix="Verify the application service is running, accessible, and correctly configured in the target environment.",
+                evidence=[
+                    Evidence("screenshot", entry_page.screenshot or "", enriched.url),
+                    Evidence("network", detail=f"Response status: {target_status}"),
+                ] if entry_page else [Evidence("network", detail=f"Failed to reach {enriched.url}")],
+                is_bug=True,
+            )
+            result.findings = [reasoner.enrich(availability_finding, f"Application: {enriched.application_name}; URL: {enriched.url}")]
+            result.test_cases = create_test_plan(enriched)
+            result.notes.append(
+                f"Target application at {enriched.url} is unavailable ({status_desc}). "
+                "Application-level testing (accessibility, functional, performance, security, and visual audits) was blocked."
+            )
+            elapsed = time.perf_counter() - start
+            result.metrics["run_duration_s"] = round(elapsed, 2)
+            result.metrics["pages_count"] = float(len(result.pages))
+            result.metrics["findings_count"] = float(len(result.findings))
+            if result.pages:
+                result.metrics["average_load_ms"] = sum(
+                    p.metrics.get("load_ms", 0) for p in result.pages
+                ) / len(result.pages)
+            result.accessibility_score = None
+            result.risk_assessment = assess_risk(result.findings, len(result.test_cases))
+            result.regression = compare_with_previous(result)
+            result.status = "error" if (target_status and target_status >= 500) or target_status is None else "blocked"
+            try:
+                save_run(result, enriched.db_url)
+            except Exception:
+                pass
+            write_reports(result)
+            _send_notifications(result, enriched)
             return result
 
         # ── 3. Test case generation ──────────────────────────────────────────────

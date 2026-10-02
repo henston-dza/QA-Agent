@@ -56,6 +56,66 @@ def _generate_mermaid_graph(result: RunResult) -> str:
     return "\n".join(lines)
 
 
+def compute_test_metrics(result: RunResult) -> tuple[int, int, int, int]:
+    """Calculate (total, passed, failed, blocked) ensuring invariant:
+    Passed >= 0, Failed >= 0, Blocked >= 0, and Passed + Failed + Blocked == Total Tests.
+    """
+    total = len(result.test_cases)
+    if total == 0:
+        return 0, 0, 0, 0
+
+    has_nav_failure = any(
+        f.module == "navigation" and f.severity in {f.severity.CRITICAL, f.severity.HIGH}
+        for f in result.findings
+    )
+    is_blocked_run = result.status in {"blocked", "error"} or has_nav_failure
+
+    if is_blocked_run:
+        failed = 1 if result.findings else 0
+        failed = min(total, failed)
+        blocked = max(0, total - failed)
+        passed = 0
+        return total, passed, failed, blocked
+
+    failing_modules: set[str] = set()
+    for f in result.findings:
+        if f.is_bug and f.severity in {f.severity.CRITICAL, f.severity.HIGH}:
+            failing_modules.add(f.module.lower())
+            if f.category:
+                failing_modules.add(f.category.lower())
+
+    failed = 0
+    blocked = 0
+    passed = 0
+
+    for test in result.test_cases:
+        cat = test.category.lower()
+        test_id_prefix = test.id.split("-")[0].lower() if "-" in test.id else test.id.lower()
+
+        if test.destructive and not result.request.allow_mutations:
+            blocked += 1
+        elif (
+            cat in failing_modules
+            or test_id_prefix in failing_modules
+            or (cat == "functional" and ("navigation" in failing_modules or "functional" in failing_modules))
+            or (cat == "security" and ("security" in failing_modules or "network" in failing_modules))
+            or (cat == "accessibility" and "accessibility" in failing_modules)
+            or (cat == "performance" and "performance" in failing_modules)
+            or (cat == "visual" and "visual" in failing_modules)
+            or (cat == "authorization" and "authorization" in failing_modules)
+            or (cat == "workflow" and "workflow" in failing_modules)
+            or (cat == "business-rule" and "business-rule" in failing_modules)
+        ):
+            failed += 1
+        else:
+            passed += 1
+
+    if passed + failed + blocked != total:
+        passed = max(0, total - failed - blocked)
+
+    return total, passed, failed, blocked
+
+
 # ---------------------------------------------------------------------------
 # HTML dashboard
 # ---------------------------------------------------------------------------
@@ -63,7 +123,7 @@ def _generate_mermaid_graph(result: RunResult) -> str:
 def _html_report(result: RunResult) -> str:
     a11y_score = result.accessibility_score
     wcag = classify_wcag_level(a11y_score)
-    wcag_color = {"AAA": "#22c55e", "AA": "#3b82f6", "A": "#f59e0b", "Needs Work": "#ef4444"}[wcag]
+    wcag_color = {"AAA": "#22c55e", "AA": "#3b82f6", "A": "#f59e0b", "Needs Work": "#ef4444", "N/A": "#64748b"}.get(wcag, "#64748b")
 
     rows = "".join(
         f"<tr><td>{html.escape(f.id)}</td>"
@@ -96,6 +156,8 @@ def _html_report(result: RunResult) -> str:
     healing_count = len(getattr(result, "healing_events", []) or [])
     successful_heals = sum(1 for h in getattr(result, "healing_events", []) if h.get("success") is True)
     rejected_heals = sum(1 for h in getattr(result, "healing_events", []) if h.get("success") is False)
+
+    total_tests, passed_tests, failed_tests, blocked_tests = compute_test_metrics(result)
 
     mermaid_graph = _generate_mermaid_graph(result)
     metrics = result.metrics
@@ -168,16 +230,16 @@ img{{border-radius:.5rem;margin:.25rem;box-shadow:0 2px 8px rgba(0,0,0,.5)}}
   <div class='card'><strong>{avg_load:.0f} ms</strong><span>Avg page load</span></div>
   <div class='card'><strong>{avg_lcp:.0f} ms</strong><span>Avg LCP</span></div>
   <div class='card'><strong>{avg_tti:.0f} ms</strong><span>Avg TTI</span></div>
-  <div class='card'><strong>{result.accessibility_score:.0f}/100</strong><span>A11y score <span class='badge'>{wcag}</span></span></div>
+  <div class='card'><strong>{f'{result.accessibility_score:.0f}/100' if result.accessibility_score is not None else 'N/A'}</strong><span>A11y score <span class='badge'>{wcag}</span></span></div>
   <div class='card'><strong>{html.escape(str(risk.get('level', 'Low')))}</strong><span>Risk score {html.escape(str(risk_score))}</span></div>
 </div>
 
 <h2>Executive Summary</h2>
 <div class='metrics-grid'>
-  <div class='card'><strong>{len(result.test_cases)}</strong><span>Total Tests</span></div>
-  <div class='card'><strong>{len(result.test_cases) - len(result.findings)}</strong><span>Passed</span></div>
-  <div class='card'><strong>{sum(1 for f in result.findings if f.is_bug and f.severity in {f.severity.CRITICAL, f.severity.HIGH})}</strong><span>Failed</span></div>
-  <div class='card'><strong>{sum(1 for n in result.notes if 'blocked' in n.lower())}</strong><span>Blocked</span></div>
+  <div class='card'><strong>{total_tests}</strong><span>Total Tests</span></div>
+  <div class='card'><strong>{passed_tests}</strong><span>Passed</span></div>
+  <div class='card'><strong>{failed_tests}</strong><span>Failed</span></div>
+  <div class='card'><strong>{blocked_tests}</strong><span>Blocked</span></div>
   <div class='card'><strong>{len(result.findings)}</strong><span>Total Findings</span></div>
   <div class='card'><strong>{risk_score}</strong><span>Risk Score</span></div>
   <div class='card'><strong>{result.metrics.get('run_duration_s', 0):.1f}s</strong><span>Execution Duration</span></div>
@@ -235,18 +297,57 @@ img{{border-radius:.5rem;margin:.25rem;box-shadow:0 2px 8px rgba(0,0,0,.5)}}
 # ---------------------------------------------------------------------------
 
 def _junit(result: RunResult) -> bytes:
+    total_tests, passed_tests, failed_tests, blocked_tests = compute_test_metrics(result)
     suite = Element(
         "testsuite", name="autonomous-qa",
-        tests=str(len(result.test_cases)), failures=str(len(result.findings)),
+        tests=str(total_tests),
+        failures=str(failed_tests),
+        skipped=str(blocked_tests),
+        errors="0",
     )
-    for test in result.test_cases:
-        case = SubElement(suite, "testcase", name=test.id, classname=test.category)
-        if test.destructive:
-            SubElement(case, "skipped", message="Mutation disabled by safety policy")
-    for finding in result.findings:
-        case = SubElement(suite, "testcase", name=finding.id, classname=finding.module)
-        failure = SubElement(case, "failure", message=finding.title, type=finding.severity.value)
-        failure.text = finding.actual
+
+    failing_by_mod: dict[str, list[Finding]] = {}
+    for f in result.findings:
+        failing_by_mod.setdefault(f.module.lower(), []).append(f)
+
+    if result.test_cases:
+        has_nav_failure = any(
+            f.module == "navigation" and f.severity in {f.severity.CRITICAL, f.severity.HIGH}
+            for f in result.findings
+        )
+        is_blocked_run = result.status in {"blocked", "error"} or has_nav_failure
+
+        for test in result.test_cases:
+            case = SubElement(suite, "testcase", name=test.id, classname=test.category)
+            cat = test.category.lower()
+            test_id_prefix = test.id.split("-")[0].lower() if "-" in test.id else test.id.lower()
+
+            if is_blocked_run:
+                if (test.id == "NAV-001" or cat in {"functional", "navigation"}) and result.findings:
+                    f = result.findings[0]
+                    failure = SubElement(case, "failure", message=f.title, type=f.severity.value)
+                    failure.text = f.actual
+                else:
+                    SubElement(case, "skipped", message="Target unavailable or application testing blocked")
+            elif test.destructive and not result.request.allow_mutations:
+                SubElement(case, "skipped", message="Mutation disabled by safety policy")
+            else:
+                matched = (
+                    failing_by_mod.get(cat, [])
+                    or failing_by_mod.get(test_id_prefix, [])
+                    or (failing_by_mod.get("navigation", []) if cat == "functional" else [])
+                )
+                crit_high = [f for f in matched if f.is_bug and f.severity in {f.severity.CRITICAL, f.severity.HIGH}]
+                if crit_high:
+                    f = crit_high[0]
+                    failure = SubElement(case, "failure", message=f.title, type=f.severity.value)
+                    failure.text = f.actual
+    else:
+        for finding in result.findings:
+            case = SubElement(suite, "testcase", name=finding.id, classname=finding.module)
+            if finding.severity in {finding.severity.CRITICAL, finding.severity.HIGH}:
+                failure = SubElement(case, "failure", message=finding.title, type=finding.severity.value)
+                failure.text = finding.actual
     return tostring(suite, encoding="utf-8", xml_declaration=True)
 
 
@@ -325,7 +426,8 @@ def _write_pdf(result: RunResult, path: Path) -> None:
         pdf.cell(0, 12, _pdf_safe(f"QA Report: {result.request.application_name}"), new_x="LMARGIN", new_y="NEXT")
         pdf.set_font("Helvetica", "", 11)
         pdf.cell(0, 8, _pdf_safe(f"Run ID: {result.run_id}  |  Status: {result.status}"), new_x="LMARGIN", new_y="NEXT")
-        pdf.cell(0, 8, _pdf_safe(f"Pages: {len(result.pages)}  |  Findings: {len(result.findings)}  |  A11y Score: {result.accessibility_score:.1f}/100"), new_x="LMARGIN", new_y="NEXT")
+        a11y_str = f"{result.accessibility_score:.1f}/100" if result.accessibility_score is not None else "N/A (Blocked)"
+        pdf.cell(0, 8, _pdf_safe(f"Pages: {len(result.pages)}  |  Findings: {len(result.findings)}  |  A11y Score: {a11y_str}"), new_x="LMARGIN", new_y="NEXT")
         from qa_agent.testing.audits import classify_wcag_level
         pdf.cell(0, 8, _pdf_safe(f"WCAG Level: {classify_wcag_level(result.accessibility_score)}"), new_x="LMARGIN", new_y="NEXT")
         pdf.ln(4)
@@ -364,7 +466,7 @@ def _write_pdf(result: RunResult, path: Path) -> None:
         lines = (
             [f"QA Report: {result.request.application_name}",
              f"Run: {result.run_id} ({result.status})",
-             f"Pages: {len(result.pages)}  Findings: {len(result.findings)}  A11y: {result.accessibility_score:.1f}/100"]
+             f"Pages: {len(result.pages)}  Findings: {len(result.findings)}  A11y: {f'{result.accessibility_score:.1f}/100' if result.accessibility_score is not None else 'N/A'}"]
             + [f"{f.id} [{f.severity.value}] {f.title}" for f in result.findings[:35]]
         )
         safe = [

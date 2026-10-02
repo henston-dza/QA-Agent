@@ -257,7 +257,7 @@ class RunResult:
     decision_events: list[dict[str, object]] = field(default_factory=list)
     ai_metadata: dict[str, Any] = field(default_factory=dict)
     output_dir: str = ""
-    accessibility_score: float = 0.0
+    accessibility_score: float | None = 0.0
     risk_assessment: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:

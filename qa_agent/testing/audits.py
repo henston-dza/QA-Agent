@@ -32,6 +32,8 @@ def audit_pages(request: RunRequest, pages: list[PageSnapshot]) -> list[Finding]
                 "The page loads successfully.",
                 f"Received HTTP {page.status}.", evidence,
             ))
+            continue
+
         if not page.language:
             findings.append(_finding(
                 "Document language is missing", Severity.MEDIUM, "accessibility", steps,
@@ -170,17 +172,18 @@ def audit_pages(request: RunRequest, pages: list[PageSnapshot]) -> list[Finding]
         if request.security_authorized:
             findings.extend(security_header_findings(page.headers, page.url))
 
+    valid_pages = [p for p in pages if not (p.status and p.status >= 400)]
     # CSRF check
-    if request.csrf_check:
-        findings.extend(check_csrf_protection(request, pages))
+    if request.csrf_check and valid_pages:
+        findings.extend(check_csrf_protection(request, valid_pages))
 
     # Rate-limit check
-    if request.rate_limit_check and request.security_authorized:
-        findings.extend(check_rate_limiting(request, pages))
+    if request.rate_limit_check and request.security_authorized and valid_pages:
+        findings.extend(check_rate_limiting(request, valid_pages))
 
     # File upload check
-    if request.file_upload_check:
-        findings.extend(check_file_upload_security(pages))
+    if request.file_upload_check and valid_pages:
+        findings.extend(check_file_upload_security(valid_pages))
 
     return findings
 
@@ -464,16 +467,20 @@ def check_file_upload_security(pages: list[PageSnapshot]) -> list[Finding]:
 # Accessibility score
 # ---------------------------------------------------------------------------
 
-def compute_accessibility_score(findings: list[Finding]) -> float:
-    """Compute a 0–100 accessibility score from audit findings."""
+def compute_accessibility_score(findings: list[Finding]) -> float | None:
+    """Compute a 0–100 accessibility score from audit findings, or None if testing was blocked."""
     a11y = [f for f in findings if f.module == "accessibility"]
+    if not a11y and any(f.module == "navigation" and f.severity in {Severity.CRITICAL, Severity.HIGH} for f in findings):
+        return None
     crit_high = sum(1 for f in a11y if f.severity in {Severity.CRITICAL, Severity.HIGH})
     medium = sum(1 for f in a11y if f.severity == Severity.MEDIUM)
     low = sum(1 for f in a11y if f.severity == Severity.LOW)
     return round(max(0.0, 100.0 - crit_high * 15.0 - medium * 7.0 - low * 3.0), 1)
 
 
-def classify_wcag_level(score: float) -> str:
+def classify_wcag_level(score: float | None) -> str:
+    if score is None:
+        return "N/A"
     if score >= 95:
         return "AAA"
     if score >= 80:

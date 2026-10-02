@@ -107,7 +107,7 @@ export default function RunDetail() {
         <div className="stat-card"><div className="value">{avgLcp.toFixed(0)} ms</div><div className="label">Avg LCP</div></div>
         <div className="stat-card"><div className="value">{avgTti.toFixed(0)} ms</div><div className="label">Avg TTI</div></div>
         <div className="stat-card">
-          <div className="value">{(run.accessibility_score || 0).toFixed(0)}</div>
+          <div className="value">{run.accessibility_score !== null && run.accessibility_score !== undefined && typeof run.accessibility_score === 'number' ? run.accessibility_score.toFixed(0) : 'N/A'}</div>
           <div className="label">A11y Score / 100</div>
         </div>
         <div className="stat-card"><div className="value">{(metrics.run_duration_s || 0).toFixed(1)}s</div><div className="label">Run Duration</div></div>
@@ -201,7 +201,7 @@ export default function RunDetail() {
       )}
 
       {activeTab === 'accessibility' && (
-        <AccessibilityScore score={run.accessibility_score || 0} findings={findings} pages={pages} />
+        <AccessibilityScore score={run.accessibility_score} findings={findings} pages={pages} />
       )}
 
       {activeTab === 'chat' && <ChatInterface runId={runId} />}
