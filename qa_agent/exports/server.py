@@ -66,21 +66,49 @@ if _HAS_FASTAPI:
         current = _run_directory(run_id)
         if (current / "report.json").is_file():
             return current
-        from qa_agent.core.database import get_run_findings, get_run_record
+        from qa_agent.core.database import (
+            get_run_findings,
+            get_run_pages,
+            get_run_record,
+            get_run_test_cases,
+        )
         from qa_agent.core.models import Finding, RunRequest, RunResult, Severity
         from qa_agent.exports.reporting import write_reports
         record = get_run_record(run_id)
         if not record:
             return current
-        request_data = json.loads(record["request_json"] or "{}")
-        request_data.setdefault("application_name", record["application_name"])
+
+        def _safe_json(val: object, default: object) -> object:
+            if not val or not isinstance(val, str):
+                return default
+            try:
+                parsed = json.loads(val)
+                return parsed if isinstance(parsed, type(default)) else default
+            except Exception:
+                return default
+
+        request_data = _safe_json(record.get("request_json"), {})
+        request_data.setdefault("application_name", record.get("application_name") or "Web Application")
         request_data.setdefault("url", "")
+
+        recorded_output_dir = record.get("output_dir")
+        target_output_dir = recorded_output_dir if recorded_output_dir else str(_find_output_dir())
+
         result = RunResult(
-            request=RunRequest.from_dict(request_data), run_id=run_id,
-            status=record["status"], output_dir=str(_find_output_dir()),
-            accessibility_score=float(record["accessibility_score"] or 0),
-            metrics=json.loads(record["metrics_json"] or "{}"),
-            regression=json.loads(record["regression_json"] or "{}"),
+            request=RunRequest.from_dict(request_data),
+            run_id=run_id,
+            status=record.get("status") or "completed",
+            output_dir=target_output_dir,
+            accessibility_score=float(record["accessibility_score"]) if record.get("accessibility_score") is not None else 0.0,
+            metrics=_safe_json(record.get("metrics_json"), {}),
+            regression=_safe_json(record.get("regression_json"), {}),
+            pages=get_run_pages(run_id),
+            test_cases=get_run_test_cases(run_id),
+            flow_graph=_safe_json(record.get("flow_graph_json"), []),
+            healing_events=_safe_json(record.get("healing_events_json"), []),
+            decision_events=_safe_json(record.get("decision_events_json"), []),
+            ai_metadata=_safe_json(record.get("ai_metadata_json"), {}),
+            risk_assessment=_safe_json(record.get("risk_assessment_json"), {}),
             notes=["Report regenerated from the persisted run record."],
         )
         for row in get_run_findings(run_id):
@@ -89,8 +117,16 @@ if _HAS_FASTAPI:
             except ValueError:
                 severity = Severity.INFORMATIONAL
             result.findings.append(Finding(
-                row["id"], row["title"], severity, row["priority"], row["module"], [],
-                row["expected"], row["actual"], "Recovered from persisted run data.", "Review the finding details.",
+                row["id"],
+                row["title"],
+                severity,
+                row["priority"],
+                row["module"],
+                [],
+                row["expected"],
+                row["actual"],
+                row.get("suggested_root_cause") or "Recovered from persisted run data.",
+                row.get("suggested_fix") or "Review the finding details.",
             ))
         write_reports(result)
         return result.artifact_dir
