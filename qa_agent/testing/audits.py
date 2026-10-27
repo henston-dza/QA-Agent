@@ -168,11 +168,20 @@ def audit_pages(request: RunRequest, pages: list[PageSnapshot]) -> list[Finding]
                 evidence,
             ))
 
-        # Security headers (passive)
-        if request.security_authorized:
-            findings.extend(security_header_findings(page.headers, page.url))
-
     valid_pages = [p for p in pages if not (p.status and p.status >= 400)]
+
+    # Security headers (passive, audited once per target origin on valid pages)
+    if request.security_authorized and valid_pages:
+        audited_origins: set[str] = set()
+        for page in valid_pages:
+            from urllib.parse import urlparse
+            from qa_agent.logic.safety import same_origin
+            if same_origin(page.url, request.url):
+                origin = urlparse(page.url).netloc
+                if origin not in audited_origins:
+                    audited_origins.add(origin)
+                    findings.extend(security_header_findings(page.headers, page.url, configured_url=request.url))
+
     # CSRF check
     if request.csrf_check and valid_pages:
         findings.extend(check_csrf_protection(request, valid_pages))
@@ -192,7 +201,56 @@ def audit_pages(request: RunRequest, pages: list[PageSnapshot]) -> list[Finding]
 # Security headers (passive)
 # ---------------------------------------------------------------------------
 
-def security_header_findings(headers: dict[str, str], url: str, *, is_authenticated: bool = False) -> list[Finding]:
+def check_https_transport(
+    configured_url: str,
+    effective_url: str,
+    headers: dict[str, str] | None = None,
+) -> list[Finding]:
+    """Check transport encryption and redirect behavior.
+
+    - HTTPS URL without redirects: no finding (uses HTTPS)
+    - HTTP URL: Target is not using HTTPS
+    - HTTP redirecting to HTTPS: no finding (upgraded to HTTPS via redirect)
+    - HTTPS redirecting to HTTP: Target is not using HTTPS (downgraded to HTTP)
+    - Missing HSTS on an HTTPS target: Handled by header audit (SEC-005-HSTS), not here.
+    """
+    findings: list[Finding] = []
+    cfg = (configured_url or "").strip().lower()
+    eff = (effective_url or "").strip().lower()
+    if not eff:
+        eff = cfg
+
+    if eff.startswith("http://"):
+        if cfg.startswith("https://"):
+            actual_msg = (
+                f"The target URL was configured with HTTPS ({configured_url}) but "
+                f"redirected or downgraded to unencrypted HTTP ({effective_url})."
+            )
+        else:
+            actual_msg = f"The target URL ({effective_url}) uses unencrypted HTTP."
+        findings.append(Finding(
+            f"SEC-HTTPS-{abs(hash((cfg, eff))) % 100000:05d}",
+            "Target is not using HTTPS",
+            Severity.HIGH,
+            "P1",
+            "security",
+            [f"Request {configured_url}", f"Inspect effective URL: {effective_url}"],
+            "Authenticated application traffic uses HTTPS transport encryption.",
+            actual_msg,
+            "The web server does not enforce HTTPS transport encryption.",
+            "Configure the web server to enforce HTTPS (TLS 1.2+) and redirect all HTTP traffic to HTTPS.",
+            [Evidence("network", detail=f"Scheme inspection: configured={configured_url}, effective={effective_url}")],
+        ))
+    return findings
+
+
+def security_header_findings(
+    headers: dict[str, str],
+    url: str,
+    *,
+    is_authenticated: bool = False,
+    configured_url: str | None = None,
+) -> list[Finding]:
     """Audit security response headers individually and return structured findings.
 
     Checks: Content-Security-Policy, Strict-Transport-Security,
@@ -312,15 +370,8 @@ def security_header_findings(headers: dict[str, str], url: str, *, is_authentica
             [Evidence("network", detail="Passive cookie-header inspection.")],
         ))
 
-    # ── HTTPS check ─────────────────────────────────────────────────────
-    if url.startswith("http://"):
-        findings.append(_finding(
-            "Target is not using HTTPS", Severity.HIGH, "security",
-            [f"Request {url}"],
-            "Authenticated application traffic uses HTTPS.",
-            "The target URL uses unencrypted HTTP.",
-            [Evidence("network", detail="URL scheme inspection.")],
-        ))
+    # ── HTTPS transport check ───────────────────────────────────────────
+    findings.extend(check_https_transport(configured_url or url, url, headers))
 
     return findings
 
@@ -467,14 +518,30 @@ def check_file_upload_security(pages: list[PageSnapshot]) -> list[Finding]:
 # Accessibility score
 # ---------------------------------------------------------------------------
 
-def compute_accessibility_score(findings: list[Finding]) -> float | None:
-    """Compute a 0–100 accessibility score from audit findings, or None if testing was blocked."""
-    a11y = [f for f in findings if f.module == "accessibility"]
-    if not a11y and any(f.module == "navigation" and f.severity in {Severity.CRITICAL, Severity.HIGH} for f in findings):
+def compute_accessibility_score(
+    findings: list[Finding],
+    pages: list[PageSnapshot] | None = None,
+) -> float | None:
+    """Compute a 0–100 accessibility score from audit findings, or None if testing was blocked or not run."""
+    if pages is not None and len(pages) == 0:
         return None
-    crit_high = sum(1 for f in a11y if f.severity in {Severity.CRITICAL, Severity.HIGH})
-    medium = sum(1 for f in a11y if f.severity == Severity.MEDIUM)
-    low = sum(1 for f in a11y if f.severity == Severity.LOW)
+    if any(f.module == "navigation" and f.severity in {Severity.CRITICAL, Severity.HIGH} for f in findings):
+        if not any(f.module == "accessibility" for f in findings):
+            return None
+    a11y = [f for f in findings if f.module == "accessibility"]
+    if not a11y:
+        return 100.0
+
+    # Deduplicate repeated identical violations to avoid stacking penalties from identical duplicate records
+    unique_a11y: dict[tuple[str, str], Finding] = {}
+    for f in a11y:
+        key = (f.title, f.actual)
+        if key not in unique_a11y:
+            unique_a11y[key] = f
+
+    crit_high = sum(1 for f in unique_a11y.values() if f.severity in {Severity.CRITICAL, Severity.HIGH})
+    medium = sum(1 for f in unique_a11y.values() if f.severity == Severity.MEDIUM)
+    low = sum(1 for f in unique_a11y.values() if f.severity == Severity.LOW)
     return round(max(0.0, 100.0 - crit_high * 15.0 - medium * 7.0 - low * 3.0), 1)
 
 
@@ -499,7 +566,7 @@ def _finding(
     steps: list[str], expected: str, actual: str, evidence: list[Evidence],
 ) -> Finding:
     return Finding(
-        f"BUG-{abs(hash((title, actual))) % 100000:05d}",
+        f"BUG-{abs(hash((title, actual, tuple(steps)))) % 100000:05d}",
         title, severity,
         "P1" if severity in {Severity.CRITICAL, Severity.HIGH} else "P2",
         module, steps, expected, actual,

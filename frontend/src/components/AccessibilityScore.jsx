@@ -1,8 +1,8 @@
 const WCAG_META = {
-  AAA: { color: '#22c55e', desc: 'Excellent — exceeds WCAG 2.1 AAA conformance criteria.' },
-  AA:  { color: '#6366f1', desc: 'Good — meets WCAG 2.1 AA (the common legal requirement).' },
-  A:   { color: '#f59e0b', desc: 'Partial — meets only WCAG 2.1 A (minimum level).' },
-  'Needs Work': { color: '#ef4444', desc: 'Below WCAG 2.1 A — significant accessibility barriers present.' },
+  AAA: { color: '#22c55e', desc: 'High automated check pass rate (~30–40% of WCAG criteria).' },
+  AA:  { color: '#6366f1', desc: 'Good automated check pass rate (~30–40% of WCAG criteria).' },
+  A:   { color: '#f59e0b', desc: 'Partial — notable automated accessibility barriers detected.' },
+  'Needs Work': { color: '#ef4444', desc: 'Below acceptable threshold — significant accessibility barriers present.' },
   'N/A': { color: '#64748b', desc: 'Not assessed — accessibility testing was blocked or target application was unavailable.' },
 }
 
@@ -53,7 +53,7 @@ export default function AccessibilityScore({ score = null, findings = [], pages 
             {isAssessed && <text x="60" y="72" textAnchor="middle" fontSize="10" fill="var(--text-muted)">/100</text>}
           </svg>
           <div style={{ marginTop: '.5rem', display: 'inline-block', background: meta.color + '22', color: meta.color, borderRadius: '9999px', padding: '.25rem .9rem', fontWeight: 700, fontSize: '.9rem' }}>
-            {level === 'N/A' ? 'N/A — Blocked' : `WCAG ${level}`}
+            {level === 'N/A' ? 'N/A — Blocked' : `Automated: ${level}`}
           </div>
         </div>
 
@@ -80,6 +80,27 @@ export default function AccessibilityScore({ score = null, findings = [], pages 
         </div>
       </div>
 
+      {/* Pages assessed list */}
+      {pages.length > 0 && (
+        <div style={{ marginBottom: '1.5rem', background: 'var(--bg-surface)', border: '1px solid var(--bg-border)', borderRadius: 'var(--radius-md)', padding: '1rem' }}>
+          <h3 style={{ fontSize: '1rem', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '.5rem' }}>
+            Pages Assessed ({pages.length})
+          </h3>
+          <ul style={{ paddingLeft: '1.2rem', color: 'var(--text-secondary)', fontSize: '.85rem', margin: 0 }}>
+            {pages.map((p, idx) => (
+              <li key={idx} style={{ marginBottom: '.25rem' }}>
+                <strong>{p.title || 'Untitled'}</strong> — <code>{p.url}</code> ({p.status ? `HTTP ${p.status}` : 'no response'})
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {/* WCAG Conformance Disclaimer */}
+      <div style={{ marginBottom: '1.5rem', padding: '.75rem 1rem', background: 'var(--bg-surface)', border: '1px solid var(--bg-border)', borderRadius: 'var(--radius-md)', fontSize: '.8rem', color: 'var(--text-muted)' }}>
+        ℹ️ <strong>Automated WCAG Screening:</strong> Automated tests screen for detectable rules (~30–40% of WCAG criteria). Automated testing alone does not certify full WCAG conformance, which requires human evaluation and screen-reader testing.
+      </div>
+
       {/* A11y findings table */}
       {a11yFindings.length > 0 ? (
         <div>
@@ -92,8 +113,8 @@ export default function AccessibilityScore({ score = null, findings = [], pages 
                 <tr><th>ID</th><th>Severity</th><th>Title</th><th>Actual</th></tr>
               </thead>
               <tbody>
-                {a11yFindings.map(f => (
-                  <tr key={f.id}>
+                {a11yFindings.map((f, idx) => (
+                  <tr key={`${f.id}-${idx}`}>
                     <td><code>{f.id}</code></td>
                     <td><span className={`badge badge-${f.severity}`}>{f.severity}</span></td>
                     <td style={{ color: 'var(--text-primary)' }}>{f.title}</td>

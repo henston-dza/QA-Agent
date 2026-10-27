@@ -56,14 +56,25 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 _REDACTED = "[REDACTED]"
 
+# Non-sensitive authentication and browser configuration keys preserved intact
+_NON_SENSITIVE_CONFIG_KEYS = frozenset({
+    "username_selector",
+    "password_selector",
+    "submit_selector",
+    "authenticated_selector",
+    "authenticated_url",
+    "session_cookie_name",
+    "auth_token_key",
+})
+
 # Keys considered sensitive in dicts/JSON
 _SENSITIVE_KEYS = frozenset({
     "password", "api_key", "apikey", "api_secret", "secret_key",
     "secret", "token", "access_token", "refresh_token",
     "authorization", "bearer", "cookie", "session_id", "sid",
-    "webhook_secret", "webhook_token", "credentials",
+    "webhook_secret", "webhook_token",
     "x_api_key", "x_auth_token", "proxy_authorization",
-    "set_cookie", "jwt",
+    "set_cookie", "jwt", "auth_token",
 })
 
 # Header names considered sensitive
@@ -100,21 +111,39 @@ def redact_text(text: str) -> str:
 
 
 def redact_dict(data: dict[str, Any]) -> dict[str, Any]:
-    """Deep-redact all sensitive values in a dictionary."""
+    """Deep-redact all sensitive values in a dictionary while preserving legitimate config."""
     if not isinstance(data, dict):
         return data
     result: dict[str, Any] = {}
     for key, value in data.items():
         key_lower = key.lower().replace("-", "_")
-        if key_lower in _SENSITIVE_KEYS:
+
+        # 1. Non-sensitive configuration keys are preserved intact
+        if key_lower in _NON_SENSITIVE_CONFIG_KEYS:
+            result[key] = value
+
+        # 2. Known sensitive keys (passwords, tokens, secrets, cookies, auth headers)
+        elif key_lower in _SENSITIVE_KEYS:
             if isinstance(value, dict):
                 result[key] = {k: _REDACTED for k in value}
-            elif isinstance(value, str):
-                result[key] = _REDACTED
             else:
                 result[key] = _REDACTED
+
+        # 3. Credentials container dictionary: recurse and redact secrets while preserving config
+        elif key_lower in ("credentials", "credential"):
+            if isinstance(value, dict):
+                redacted_creds = redact_dict(value)
+                if "username" in redacted_creds and redacted_creds["username"]:
+                    redacted_creds["username"] = _REDACTED
+                result[key] = redacted_creds
+            else:
+                result[key] = _REDACTED
+
+        # 4. Nested dictionaries: recurse
         elif isinstance(value, dict):
             result[key] = redact_dict(value)
+
+        # 5. Nested lists: process items
         elif isinstance(value, list):
             result[key] = [
                 redact_dict(item) if isinstance(item, dict)
@@ -122,10 +151,14 @@ def redact_dict(data: dict[str, Any]) -> dict[str, Any]:
                 else item
                 for item in value
             ]
+
+        # 6. String values: redact sensitive patterns
         elif isinstance(value, str):
             result[key] = redact_text(value)
+
         else:
             result[key] = value
+
     return result
 
 

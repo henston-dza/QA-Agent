@@ -34,3 +34,7 @@ qa-agent = "qa_agent.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["qa_agent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["scratch", "frontend", "node_modules", "artifacts", ".agents"]

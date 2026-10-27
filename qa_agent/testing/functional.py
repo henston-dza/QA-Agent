@@ -79,9 +79,17 @@ def run_functional_tests(
                 findings.extend(_test_boundary_values(page, request, evidence_dir, snapshots))
             if request.test_button_functionality and snapshots:
                 findings.extend(_test_button_functionality(page, request, evidence_dir, snapshots))
+        except Exception as exc:
+            findings.append(_note_finding("FUNC-SESSION", f"Functional session encountered {type(exc).__name__}."))
         finally:
-            ctx.close()
-            browser.close()
+            try:
+                ctx.close()
+            except Exception:
+                pass
+            try:
+                browser.close()
+            except Exception:
+                pass
     return findings
 
 
@@ -998,10 +1006,14 @@ def _test_button_functionality(page, request: RunRequest, evidence_dir: Path, sn
     # Test just one page to avoid taking too long
     for snap in snapshots[:1]:
         try:
+            if page.is_closed():
+                break
             page.goto(snap.url, wait_until="domcontentloaded", timeout=12000)
-            buttons = page.locator('button:not([type="submit"])')
+            buttons = page.locator('button:not([type="submit"]):not([aria-label*="close" i]):not([aria-label*="logout" i]):not(.close-dialog)')
             if buttons.count() > 0:
-                buttons.first.click(timeout=1000)
+                vis_btns = buttons.locator("visible=true")
+                target = vis_btns.first if vis_btns.count() > 0 else buttons.first
+                target.click(timeout=1000)
                 page.wait_for_timeout(200)
         except Exception:
             continue

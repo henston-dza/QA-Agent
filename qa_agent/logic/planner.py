@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from qa_agent.core.models import RunRequest, TestCase
+from qa_agent.core.models import PageSnapshot, RunRequest, TestCase
+from qa_agent.logic.functional_planner import FunctionalPlanner
 from qa_agent.logic.reasoning import configured_reasoner
 
 
@@ -35,13 +36,19 @@ def _rule_expected(rule: str) -> str:
     return f"{rule_text} is enforced and observable to the user."
 
 
-def create_test_plan(request: RunRequest) -> list[TestCase]:
+def create_test_plan(request: RunRequest, pages: list[PageSnapshot] | None = None) -> list[TestCase]:
     tests = [
         TestCase("NAV-001", "Discover and validate navigation", "functional", "high", ["Open each discovered same-origin page", "Record response and title"], "Navigation pages load without client or server errors."),
         TestCase("A11Y-001", "Audit baseline accessibility", "accessibility", "medium", ["Inspect semantic elements and interactive controls"], "Images, inputs, document language, and page landmarks meet baseline requirements."),
         TestCase("PERF-001", "Measure browser performance", "performance", "medium", ["Load each discovered page", "Collect browser timing metrics"], "Core pages meet configured performance expectations."),
         TestCase("VIS-001", "Capture visual evidence", "visual", "medium", ["Capture each discovered page"], "Pages render without obvious browser-level failures."),
     ]
+    # Add concrete functional test cases
+    try:
+        functional_tests = FunctionalPlanner(request, pages).plan()
+        tests.extend(functional_tests)
+    except Exception:
+        pass
     if request.credentials and request.credentials.username and request.credentials.password:
         tests.extend([
             TestCase("AUTH-001", "Valid Login", "security", "critical", ["Open login page", "Enter valid credentials", "Submit"], "Login succeeds and redirects to protected area."),

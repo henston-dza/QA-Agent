@@ -117,6 +117,42 @@ _DOM_EVAL = """() => {
                 }
             }
             return overlaps;
+        })(),
+        interactiveElements: (function() {
+            const items = [];
+            const seen = new Set();
+            const elements = [...document.querySelectorAll('button, a[href], input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], mat-card, .mat-card')];
+            for (const el of elements) {
+                if (items.length >= 35) break;
+                const type = (el.getAttribute('type') || '').toLowerCase();
+                if (type === 'password') continue;
+                const tag = el.tagName.toLowerCase();
+                const id = el.id ? '#' + el.id : '';
+                const name = el.getAttribute('name') || '';
+                const ariaLabel = (el.getAttribute('aria-label') || '').trim();
+                const placeholder = (el.getAttribute('placeholder') || '').trim();
+                const role = el.getAttribute('role') || '';
+                const text = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+                const routerLink = el.getAttribute('routerlink') || '';
+                const href = (el.getAttribute('href') || '').trim();
+                const key = `${tag}|${id}|${name}|${ariaLabel}|${text}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                items.push({
+                    tag,
+                    selector: id || (name ? `${tag}[name='${name}']` : (ariaLabel ? `${tag}[aria-label*='${ariaLabel.slice(0, 20)}' i]` : '')),
+                    id,
+                    name,
+                    role,
+                    aria_label: ariaLabel,
+                    placeholder,
+                    text: text.slice(0, 40),
+                    router_link: routerLink,
+                    href: href.startsWith('#') || href.startsWith('/') ? href : '',
+                    disabled: el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true'
+                });
+            }
+            return items;
         })()
     };
 }"""
@@ -412,7 +448,7 @@ class PlaywrightBrowser:
 
         while queue and len(snapshots) < request.max_pages:
             url, parent_url, depth = queue.popleft()
-            url = canonical_url(urldefrag(url).url)
+            url = canonical_url(url)
             if url in visited or not same_origin(url, request.url):
                 continue
             visited.add(url)
@@ -422,8 +458,21 @@ class PlaywrightBrowser:
                     flow_graph.append([parent_url, url])
 
             cpu_proc = start_cpu_measurement()
-            response = page.goto(url, wait_until="domcontentloaded")
-            page.wait_for_timeout(150)
+            try:
+                response = page.goto(url, wait_until="domcontentloaded")
+                page.wait_for_timeout(150)
+            except Exception as nav_err:
+                finish_cpu_measurement(cpu_proc)
+                if not snapshots:
+                    snapshots.append(PageSnapshot(
+                        url=url,
+                        title=f"Navigation Error: {nav_err}",
+                        status=0,
+                        browser=browser_name,
+                        metrics={},
+                    ))
+                    break
+                continue
             cpu_pct = finish_cpu_measurement(cpu_proc)
 
             # Security: directory listing / sensitive file probe
@@ -563,6 +612,7 @@ class PlaywrightBrowser:
                 page._action_history = []
             snap.healing_events = list(getattr(page, "_healing_events", []) or [])
             snap.action_history = list(getattr(page, "_action_history", []) or [])
+            snap.interactive_elements = list(dom.get("interactiveElements", []) or [])
             snapshots.append(snap)
 
             old_err = len(console_errors)
@@ -570,6 +620,11 @@ class PlaywrightBrowser:
 
             # Determine if this is the login page
             is_login_page = url == canonical_url(request.url)
+
+            # Prevent active security probing and crawling on off-origin pages (e.g. external redirects)
+            is_off_origin = not same_origin(page.url, request.url)
+            if is_off_origin:
+                continue
 
             should_skip = self._should_skip_page(
                 page,
@@ -746,57 +801,69 @@ class PlaywrightBrowser:
                     continue
 
                 # ── SQL Injection ────────────────────────────────────────────
+                baseline_content = page.content().lower()
                 sqli = "' OR '1'='1"
                 inp.fill(sqli)
                 page.wait_for_timeout(150)
                 content = page.content().lower()
+                matched_sig = None
                 for sig in [
-                    "sql syntax", "mysql_fetch", "sqlite3",
-                    "postgresql query failed", "ora-00933",
-                    "unclosed quotation mark", "sql server",
+                    "you have an error in your sql syntax",
+                    "mysql_fetch",
+                    "syntax error at or near",
+                    "sqlite3.operationalerror",
+                    "unclosed quotation mark",
+                    "ora-00933",
+                    "microsoft sql native client error",
+                    "postgresql query failed",
+                    "pg_query",
+                    "unrecognized token:",
                 ]:
-                    if sig in content:
-                        console_errors.append(
-                            f"SECURITY_VULN_SQLI: SQL Injection on input with payload "
-                            f"'{sqli}'. Matched DB error signature: {sig}"
-                        )
-                        # Highlight the vulnerable input and screenshot it
-                        if evidence_dir:
+                    if sig in content and sig not in baseline_content:
+                        matched_sig = sig
+                        break
+                if matched_sig:
+                    console_errors.append(
+                        f"SECURITY_VULN_SQLI: SQL Injection on input with payload "
+                        f"'{sqli}'. Matched DB error signature: {matched_sig}"
+                    )
+                    # Highlight the vulnerable input and screenshot it
+                    if evidence_dir:
+                        try:
+                            page.evaluate(
+                                "el => { el.style.outline='4px solid red';"
+                                " el.style.boxShadow='0 0 8px red'; }",
+                                inp.element_handle(),
+                            )
+                            ss_path = str(
+                                evidence_dir
+                                / f"{browser_name}-sqli-input{i}-page{page_idx}.png"
+                            )
+                            page.screenshot(path=ss_path, full_page=True)
+                            captured.append(ss_path)
+                            # record decision event for probe hit
                             try:
-                                page.evaluate(
-                                    "el => { el.style.outline='4px solid red';"
-                                    " el.style.boxShadow='0 0 8px red'; }",
-                                    inp.element_handle(),
-                                )
-                                ss_path = str(
-                                    evidence_dir
-                                    / f"{browser_name}-sqli-input{i}-page{page_idx}.png"
-                                )
-                                page.screenshot(path=ss_path, full_page=True)
-                                captured.append(ss_path)
-                                # record decision event for probe hit
-                                try:
-                                    if hasattr(page, "_healing_events") and page._healing_events is not None:
-                                        page._healing_events.append({
-                                            "action": "security_probe_sqli",
-                                            "page": url,
-                                            "target": inp.get_attribute("name") if hasattr(inp, 'get_attribute') else '',
-                                            "reason": "Active SQLi probe matched DB error signature",
-                                            "confidence": 0.8,
-                                            "risk": "high",
-                                            "result": sig,
-                                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                                        })
-                                except Exception:
-                                    pass
-                                # Remove highlight
-                                page.evaluate(
-                                    "el => { el.style.outline=''; el.style.boxShadow=''; }",
-                                    inp.element_handle(),
-                                )
+                                if hasattr(page, "_healing_events") and page._healing_events is not None:
+                                    page._healing_events.append({
+                                        "action": "security_probe_sqli",
+                                        "page": url,
+                                        "target": inp.get_attribute("name") if hasattr(inp, 'get_attribute') else '',
+                                        "reason": "Active SQLi probe matched DB error signature",
+                                        "confidence": 0.8,
+                                        "risk": "high",
+                                        "result": matched_sig,
+                                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                                    })
                             except Exception:
                                 pass
-                        break
+                            # Remove highlight
+                            page.evaluate(
+                                "el => { el.style.outline=''; el.style.boxShadow=''; }",
+                                inp.element_handle(),
+                            )
+                        except Exception:
+                            pass
+                    break
 
                 # ── XSS ─────────────────────────────────────────────────────
                 xss = "<script>console.warn('QA_XSS')</script>"
@@ -845,10 +912,7 @@ class PlaywrightBrowser:
             pass
         return captured
 
-    @staticmethod
-    def _negative_input_test(page) -> None:
-        # Deprecated signature kept for compatibility.
-        return None
+
 
     @staticmethod
     def _negative_input_test(page, on_decision=None) -> None:
@@ -890,10 +954,7 @@ class PlaywrightBrowser:
         except Exception:
             pass
 
-    @staticmethod
-    def _mutation_test(page) -> None:
-        # Deprecated signature kept for compatibility.
-        return None
+
 
     @staticmethod
     def _mutation_test(page, on_decision=None) -> None:

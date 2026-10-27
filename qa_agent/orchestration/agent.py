@@ -7,7 +7,7 @@ from pathlib import Path
 from qa_agent.core.database import save_run
 from qa_agent.core.models import Evidence, Finding, RunRequest, RunResult, Severity
 from qa_agent.exports.history import compare_with_previous
-from qa_agent.exports.reporting import write_reports
+from qa_agent.exports.reporting import evaluate_test_cases, write_reports
 from qa_agent.logic.planner import create_test_plan
 from qa_agent.logic.reasoning import HeuristicReasoner, OpenAIResponsesReasoner, configured_reasoner
 from qa_agent.logic.risk import assess_risk
@@ -37,6 +37,7 @@ def run(request: RunRequest, output_dir: str = "artifacts", browser: Any = None)
         if safety_issues:
             result.notes.extend(safety_issues)
             result.status = "blocked"
+            result.accessibility_score = None
             write_reports(result)
             return result
 
@@ -76,6 +77,7 @@ def run(request: RunRequest, output_dir: str = "artifacts", browser: Any = None)
         except BrowserUnavailable as exc:
             result.notes.append(str(exc))
             result.status = "error"
+            result.accessibility_score = None
             write_reports(result)
             return result
 
@@ -126,6 +128,7 @@ def run(request: RunRequest, output_dir: str = "artifacts", browser: Any = None)
             result.risk_assessment = assess_risk(result.findings, len(result.test_cases))
             result.regression = compare_with_previous(result)
             result.status = "error" if (target_status and target_status >= 500) or target_status is None else "blocked"
+            evaluate_test_cases(result)
             try:
                 save_run(result, enriched.db_url)
             except Exception:
@@ -135,7 +138,11 @@ def run(request: RunRequest, output_dir: str = "artifacts", browser: Any = None)
             return result
 
         # ── 3. Test case generation ──────────────────────────────────────────────
-        result.test_cases = create_test_plan(enriched)
+        result.test_cases = create_test_plan(enriched, result.pages)
+        try:
+            result.ai_metadata = getattr(enriched, "ai_metadata", {}) or {}
+        except Exception:
+            pass
 
         # ── 4. Page audits (a11y, performance, security headers, CSRF, rate-limit, file upload) ──
         result.findings.extend(audit_pages(enriched, result.pages))
@@ -159,7 +166,31 @@ def run(request: RunRequest, output_dir: str = "artifacts", browser: Any = None)
         # ── 8. Extended performance analysis (TTI, CLS, CPU, slow resources) ─────
         result.findings.extend(performance_findings(result.pages, enriched))
 
-        # ── 9. Functional testing (logout, session timeout, CRUD, data persistence, error UX) ──
+        # ── 9. Functional testing (genuine Playwright test execution + existing functional probes) ──
+        functional_cases = [tc for tc in result.test_cases if tc.id.startswith("FUNC-")]
+        if functional_cases:
+            if getattr(enriched, "adaptive_mode", False):
+                try:
+                    from qa_agent.logic.adaptive_engine import AdaptiveExecutionEngine
+                    engine = AdaptiveExecutionEngine(
+                        request=enriched,
+                        evidence_dir=evidence_dir,
+                        browser=browser,
+                        db_url=enriched.db_url,
+                        config=getattr(enriched, "adaptive_config", None),
+                    )
+                    engine.run(result)
+                except Exception as exc:
+                    result.notes.append(f"Adaptive engine error: {str(exc)}")
+            else:
+                try:
+                    from qa_agent.browsering.functional_executor import FunctionalExecutor
+                    executor = FunctionalExecutor(enriched, evidence_dir)
+                    executor.execute_suite(functional_cases, browser=browser)
+                except Exception as exc:
+                    for tc in functional_cases:
+                        if tc.status not in ("passed", "failed", "blocked"):
+                            tc.mark_error(f"Functional executor error: {str(exc)}")
         result.findings.extend(
             run_functional_tests(enriched, result.pages, evidence_dir)
         )
@@ -196,6 +227,15 @@ def run(request: RunRequest, output_dir: str = "artifacts", browser: Any = None)
 
         # ── 13. Persist to database ───────────────────────────────────────────────
         result.status = "completed"
+        evaluate_test_cases(result)
+
+        # ── Coverage Intelligence (Phase 5) ───────────────────────────────────────
+        try:
+            from qa_agent.logic.coverage import analyze_coverage
+            result.coverage = analyze_coverage(result, enriched, reasoner)
+        except Exception as cov_exc:
+            result.coverage = {"error": str(cov_exc)}
+
         try:
             save_run(result, enriched.db_url)
         except Exception:
@@ -211,6 +251,7 @@ def run(request: RunRequest, output_dir: str = "artifacts", browser: Any = None)
     except Exception as exc:
         elapsed = time.perf_counter() - start
         result.status = "error"
+        result.accessibility_score = None
         result.notes.append(str(exc))
         result.metrics["run_duration_s"] = round(elapsed, 2)
         try:

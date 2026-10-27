@@ -15,6 +15,7 @@ _ALIAS_TARGETS = {
     "database": "qa_agent.core.database",
     "env": "qa_agent.core.env",
     "functional": "qa_agent.testing.functional",
+    "functional_planner": "qa_agent.logic.functional_planner",
     "history": "qa_agent.exports.history",
     "integrations": "qa_agent.exports.integrations",
     "load": "qa_agent.testing.load",

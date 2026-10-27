@@ -34,6 +34,7 @@ def main() -> None:
     run_cmd.add_argument("--test-data-persistence", action="store_true", help="Test data persistence after form submit")
     run_cmd.add_argument("--locust",             action="store_true", help="Enable Locust smoke test")
     run_cmd.add_argument("--keyboard-nav",       action="store_true", help="Enable keyboard navigation probe (Tab + arrow keys)")
+    run_cmd.add_argument("--adaptive",           action="store_true", help="Enable adaptive test execution")
     run_cmd.add_argument("--db-url",             default=None, help="Database URL (default: SQLite qa_agent_runs.sqlite)")
 
     # ── serve ────────────────────────────────────────────────────────────────
@@ -75,6 +76,7 @@ def main() -> None:
     if args.test_data_persistence: data["test_data_persistence"] = True
     if args.locust:             data["locust_authorized"] = True
     if args.keyboard_nav:       data["test_keyboard_navigation"] = True
+    if args.adaptive:           data["adaptive_mode"] = True
     if args.db_url:             data["db_url"] = args.db_url
 
     try:

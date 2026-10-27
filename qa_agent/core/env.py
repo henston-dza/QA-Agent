@@ -117,7 +117,7 @@ def _resolve_model(provider: str) -> str:
     if provider == "anthropic":
         return _first_non_empty(_get_env("AI_MODEL"), "claude-3.1")
     if provider == "google":
-        return _first_non_empty(_get_env("AI_MODEL"), "gemini-1.0")
+        return _first_non_empty(_get_env("AI_MODEL"), "gemini-3-flash-preview")
     return _first_non_empty(_get_env("AI_MODEL"), _get_env("OPENAI_MODEL"), "")
 
 

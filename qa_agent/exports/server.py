@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -55,18 +56,26 @@ if _HAS_FASTAPI:
         from qa_agent.exports.scheduler import RunScheduler
         return RunScheduler(str(_find_output_dir() / "schedules.json"))
 
+    def _validate_run_id(run_id: str) -> str:
+        if not run_id or not re.match(r"^[a-zA-Z0-9_\-]+$", run_id):
+            raise HTTPException(status_code=400, detail="Invalid run_id")
+        return run_id
+
     def _run_directory(run_id: str) -> Path:
         """Resolve a run's artifact directory, including custom output roots."""
+        _validate_run_id(run_id)
         from qa_agent.core.database import get_run_output_dir
         output_root = get_run_output_dir(run_id) or str(_find_output_dir())
         return Path(output_root) / run_id
 
     def _recover_artifacts(run_id: str) -> Path:
         """Recreate every export from the persisted run summary when needed."""
+        _validate_run_id(run_id)
         current = _run_directory(run_id)
         if (current / "report.json").is_file():
             return current
         from qa_agent.core.database import (
+            get_run_execution_attempts,
             get_run_findings,
             get_run_pages,
             get_run_record,
@@ -99,7 +108,7 @@ if _HAS_FASTAPI:
             run_id=run_id,
             status=record.get("status") or "completed",
             output_dir=target_output_dir,
-            accessibility_score=float(record["accessibility_score"]) if record.get("accessibility_score") is not None else 0.0,
+            accessibility_score=float(record["accessibility_score"]) if record.get("accessibility_score") is not None else None,
             metrics=_safe_json(record.get("metrics_json"), {}),
             regression=_safe_json(record.get("regression_json"), {}),
             pages=get_run_pages(run_id),
@@ -109,6 +118,9 @@ if _HAS_FASTAPI:
             decision_events=_safe_json(record.get("decision_events_json"), []),
             ai_metadata=_safe_json(record.get("ai_metadata_json"), {}),
             risk_assessment=_safe_json(record.get("risk_assessment_json"), {}),
+            coverage=_safe_json(record.get("coverage_json"), {}),
+            adaptive_telemetry=_safe_json(record.get("adaptive_telemetry_json"), {}),
+            execution_attempts=get_run_execution_attempts(run_id),
             notes=["Report regenerated from the persisted run record."],
         )
         for row in get_run_findings(run_id):
@@ -155,6 +167,11 @@ if _HAS_FASTAPI:
                         "labels": [{"name": "severity", "value": finding.get("severity", "Unknown")}, {"name": "feature", "value": finding.get("module", "general")}],
                     }))
         return archive.getvalue()
+
+    @app.get("/health", summary="Health check")
+    @app.get("/api/health", summary="Health check")
+    async def health_check():
+        return {"status": "ok", "version": "0.3.0"}
 
     @app.get("/api/runs", summary="List all runs")
     async def list_runs(_: None = Depends(_authorize)):
@@ -203,6 +220,9 @@ if _HAS_FASTAPI:
             "excel": ("findings.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", f"{run_id}-findings.xlsx"),
             "json": ("report.json", "application/json", f"{run_id}-report.json"),
             "junit": ("junit.xml", "application/xml", f"{run_id}-junit.xml"),
+            "csv": ("findings.csv", "text/csv", f"{run_id}-findings.csv"),
+            "test_cases_csv": ("test_cases.csv", "text/csv", f"{run_id}-test_cases.csv"),
+            "functional_csv": ("functional_tests.csv", "text/csv", f"{run_id}-functional_tests.csv"),
         }
         if format == "allure":
             return Response(
@@ -241,7 +261,9 @@ if _HAS_FASTAPI:
     async def get_artifact(file_path: str, _: None = Depends(_authorize)):
         output_dir = _find_output_dir().resolve()
         target = (output_dir / file_path).resolve()
-        if target != output_dir and output_dir not in target.parents:
+        try:
+            target.relative_to(output_dir)
+        except ValueError:
             raise HTTPException(status_code=400, detail="Invalid artifact path")
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail="Artifact not found")
@@ -249,11 +271,12 @@ if _HAS_FASTAPI:
 
     @app.get("/api/runs/{run_id}/findings", summary="Get findings for a run")
     async def get_findings(run_id: str, _: None = Depends(_authorize)):
-        from qa_agent.core.database import get_run_findings
-        findings = get_run_findings(run_id)
-        if not findings:
-            raise HTTPException(status_code=404, detail="Run not found or has no findings")
-        return findings
+        _validate_run_id(run_id)
+        from qa_agent.core.database import get_run_findings, get_run_record
+        record = get_run_record(run_id)
+        if not record:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return get_run_findings(run_id)
 
     @app.post("/api/runs", summary="Start a new QA run")
     async def start_run(body: dict, _: None = Depends(_authorize)):
@@ -264,8 +287,11 @@ if _HAS_FASTAPI:
             req = RunRequest.from_dict(body)
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        request_file = _request_json_path()
-        request_file.write_text(json.dumps(body, indent=2), encoding="utf-8")
+        try:
+            request_file = _request_json_path()
+            request_file.write_text(json.dumps(body, indent=2), encoding="utf-8")
+        except Exception:
+            pass
         loop = asyncio.get_event_loop()
         with concurrent.futures.ThreadPoolExecutor() as pool:
             result = await loop.run_in_executor(pool, agent_run, req, str(_find_output_dir()))
@@ -290,15 +316,16 @@ if _HAS_FASTAPI:
 
     @app.post("/api/runs/{run_id}/chat", summary="Chat with AI about a run")
     async def chat(run_id: str, body: dict, _: None = Depends(_authorize)):
-        output_dir = _run_directory(run_id).parent
-        result_file = output_dir / run_id / "report.json"
+        _validate_run_id(run_id)
+        artifact_dir = _recover_artifacts(run_id)
+        result_file = artifact_dir / "report.json"
         if not result_file.exists():
             raise HTTPException(status_code=404, detail="Run not found")
         question = body.get("question", "").strip()
         if not question:
             raise HTTPException(status_code=400, detail="'question' field is required")
         from qa_agent.exports.chat import ask_chat
-        answer = ask_chat(run_id, question, output_dir=str(output_dir))
+        answer = ask_chat(run_id, question, output_dir=str(artifact_dir.parent))
         return {"run_id": run_id, "question": question, "answer": answer}
 
     # Serve React build if it exists
@@ -329,7 +356,9 @@ else:
             def do_GET(self):
                 parsed = urlparse(self.path)
                 route = parsed.path
-                if route == "/api/runs":
+                if route in ("/health", "/api/health"):
+                    self._json({"status": "ok", "version": "0.3.0"})
+                elif route == "/api/runs":
                     self._json(_list_runs_stdlib(output))
                 elif route.startswith("/api/runs/") and route.endswith("/report"):
                     rid = route.split("/")[3]

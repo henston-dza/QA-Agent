@@ -10,15 +10,48 @@ from urllib.request import Request, urlopen
 from qa_agent.core.models import Evidence, Finding, PageSnapshot, RunRequest, Severity
 
 
-def discover_api_urls(pages: list[PageSnapshot]) -> list[str]:
-    return sorted({url for page in pages for url in page.api_urls if url.startswith(("http://", "https://"))})
+_PUBLIC_ENDPOINT_PATTERNS = [
+    r"/assets/", r"/i18n/", r"\.json$", r"/languages", r"/products",
+    r"/categories", r"/challenges", r"/public/", r"/version", r"/health",
+    r"/about", r"/config", r"/status", r"/favicon", r"/manifest",
+    r"/swagger", r"/api-docs", r"/openapi", r"/docs",
+]
+
+_PROTECTED_ENDPOINT_PATTERNS = [
+    r"/admin", r"/user[s]?", r"/profile", r"/account", r"/basket",
+    r"/orders", r"/wallet", r"/card", r"/settings", r"/payment",
+    r"/internal", r"/private", r"/dashboard", r"/auth/me",
+]
+
+
+def is_expected_public_endpoint(url: str) -> bool:
+    from urllib.parse import urlparse
+    import re
+    path = urlparse(url).path.lower()
+    return any(re.search(pat, path) for pat in _PUBLIC_ENDPOINT_PATTERNS)
+
+
+def is_protected_endpoint(url: str) -> bool:
+    from urllib.parse import urlparse
+    import re
+    path = urlparse(url).path.lower()
+    return any(re.search(pat, path) for pat in _PROTECTED_ENDPOINT_PATTERNS)
+
+
+def discover_api_urls(pages: list[PageSnapshot], target_url: str | None = None) -> list[str]:
+    from qa_agent.logic.safety import same_origin
+    urls = {url for page in pages for url in page.api_urls if url.startswith(("http://", "https://"))}
+    if target_url:
+        urls = {u for u in urls if same_origin(u, target_url)}
+    return sorted(urls)
 
 
 def api_smoke_test(request: RunRequest, pages: list[PageSnapshot]) -> list[Finding]:
     """Contract checks on discovered same-origin APIs + auth probes + invalid payload probes."""
     endpoints: list[dict] = []
 
-    for url in discover_api_urls(pages):
+    target_base = request.api_base_url or request.url
+    for url in discover_api_urls(pages, target_base):
         endpoints.append({"url": url, "method": "GET", "schema": None})
 
     if request.api_documentation_url:
@@ -95,19 +128,49 @@ def api_smoke_test(request: RunRequest, pages: list[PageSnapshot]) -> list[Findi
         # Auth probe — unauthenticated GET (no cookies / auth headers)
         # ------------------------------------------------------------------
         if method == "GET" and request.security_authorized:
-            try:
-                unauth_req = Request(url, headers={"Accept": "application/json"}, method="GET")
-                unauth_resp = urlopen(unauth_req, timeout=10)
-                if unauth_resp.status == 200:
-                    findings.append(_api_finding(
-                        "API endpoint accessible without authentication", Severity.HIGH, url,
-                        "An unauthenticated GET request returned HTTP 200. "
-                        "If this endpoint requires auth, authentication enforcement is missing.",
-                    ))
-            except (HTTPError, URLError):
-                pass  # 401/403/network error = auth is enforced
-            except Exception:
+            if is_expected_public_endpoint(url):
+                # Public endpoints return 200 by design; not a vulnerability
                 pass
+            else:
+                try:
+                    unauth_req = Request(url, headers={"Accept": "application/json"}, method="GET")
+                    unauth_resp = urlopen(unauth_req, timeout=10)
+                    if unauth_resp.status == 200:
+                        body_preview = unauth_resp.read(50_000).decode("utf-8", errors="ignore")
+                        has_sensitive_data = any(
+                            k in body_preview.lower()
+                            for k in ["\"password\"", "\"secret\"", "\"private_key\"", "\"creditcard\""]
+                        )
+                        is_prot = is_protected_endpoint(url)
+                        if has_sensitive_data:
+                            findings.append(_api_finding(
+                                "API endpoint exposes sensitive data without authentication",
+                                Severity.CRITICAL, url,
+                                f"Unauthenticated GET to {url} returned HTTP 200 with sensitive data fields in the response body.",
+                            ))
+                        elif is_prot:
+                            if request.api_headers:
+                                findings.append(_api_finding(
+                                    "Protected API endpoint accessible without authentication",
+                                    Severity.HIGH, url,
+                                    f"Unauthenticated GET to protected endpoint {url} returned HTTP 200 without requiring credentials.",
+                                ))
+                            else:
+                                findings.append(_api_finding(
+                                    "Potentially protected API endpoint accessible without authentication",
+                                    Severity.MEDIUM, url,
+                                    f"Unauthenticated GET to {url} returned HTTP 200. Review endpoint access policies.",
+                                ))
+                        else:
+                            findings.append(_api_finding(
+                                "API endpoint accessible without authentication (review required)",
+                                Severity.INFORMATIONAL, url,
+                                f"Unauthenticated GET returned HTTP 200. Verify whether {url} is intended to be public.",
+                            ))
+                except (HTTPError, URLError):
+                    pass  # 401/403/network error = auth is enforced
+                except Exception:
+                    pass
 
         # ------------------------------------------------------------------
         # Invalid payload probe — POST with malformed JSON

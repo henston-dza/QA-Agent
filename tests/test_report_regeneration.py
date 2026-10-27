@@ -21,6 +21,7 @@ from qa_agent.core.models import (
     RunResult,
     Severity,
     TestCase as QATestCase,
+    TestExecutionAttempt,
 )
 from qa_agent.exports.server import _recover_artifacts
 
@@ -274,6 +275,99 @@ class ReportRegenerationTests(unittest.TestCase):
                 self.assertEqual(report.get("ai_metadata"), {})
                 self.assertEqual(report.get("risk_assessment"), {})
 
+                # In report.html, unrecorded risk must NOT be rendered as "Risk score 0"
+                html_text = (recovered_dir / "report.html").read_text(encoding="utf-8")
+                self.assertIn("N/A — Not recorded", html_text)
+                self.assertNotIn("Risk score 0", html_text)
+
+    def test_explicit_zero_risk_and_a11y_preserved(self):
+        """Verify that genuine zero values for risk score and accessibility are preserved upon regeneration."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "runs.sqlite")
+            req = RunRequest(url="https://app.test", application_name="ZeroTestApp")
+            result = RunResult(request=req, run_id="zero-run-1", status="completed", output_dir=tmp)
+            result.risk_assessment = {"score": 0, "level": "Low"}
+            result.accessibility_score = 0.0
+            save_run(result, db_path)
+
+            import shutil
+            import unittest.mock as mock
+            artifact_dir = Path(tmp) / "zero-run-1"
+            if artifact_dir.exists():
+                shutil.rmtree(artifact_dir)
+
+            with mock.patch("qa_agent.core.database._DEFAULT_DB", db_path):
+                recovered_dir = _recover_artifacts("zero-run-1")
+                self.assertTrue((recovered_dir / "report.html").exists())
+                html_text = (recovered_dir / "report.html").read_text(encoding="utf-8")
+                self.assertIn("Risk score 0", html_text)
+                self.assertIn("0/100", html_text)
+
+    def test_isolated_run_recovery_leaves_unrelated_runs_untouched(self):
+        """Verifies that regenerating run A artifacts touches only run A."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "runs.sqlite")
+            reqA = RunRequest(url="https://appA.test", application_name="AppA")
+            resA = RunResult(request=reqA, run_id="run-A", status="completed", output_dir=tmp)
+            resA.pages = [
+                PageSnapshot(
+                    url="https://appA.test",
+                    title="App A",
+                    status=200,
+                    links=[],
+                    forms=0,
+                    buttons=0,
+                    inputs=[],
+                    images=[],
+                    headings=[],
+                    has_main_landmark=True,
+                    language="en",
+                    metrics={"lcp_ms": 1100},
+                )
+            ]
+            resA.risk_assessment = {"score": 25, "level": "Critical"}
+            save_run(resA, db_path)
+
+            reqB = RunRequest(url="https://appB.test", application_name="AppB")
+            resB = RunResult(request=reqB, run_id="run-B", status="completed", output_dir=tmp)
+            resB.pages = [
+                PageSnapshot(
+                    url="https://appB.test",
+                    title="App B",
+                    status=200,
+                    links=[],
+                    forms=0,
+                    buttons=0,
+                    inputs=[],
+                    images=[],
+                    headings=[],
+                    has_main_landmark=True,
+                    language="en",
+                    metrics={"lcp_ms": 800},
+                )
+            ]
+            resB.risk_assessment = {"score": 5, "level": "Medium"}
+            save_run(resB, db_path)
+
+            dirA = Path(tmp) / "run-A"
+            dirB = Path(tmp) / "run-B"
+            dirA.mkdir(parents=True, exist_ok=True)
+            dirB.mkdir(parents=True, exist_ok=True)
+            sentinel_file_B = dirB / "sentinel.txt"
+            sentinel_file_B.write_text("unrelated run B data", encoding="utf-8")
+
+            import shutil
+            import unittest.mock as mock
+            if dirA.exists():
+                shutil.rmtree(dirA)
+
+            with mock.patch("qa_agent.core.database._DEFAULT_DB", db_path):
+                recoveredA = _recover_artifacts("run-A")
+                self.assertTrue((recoveredA / "report.json").exists())
+                self.assertTrue((recoveredA / "report.html").exists())
+                self.assertTrue(sentinel_file_B.exists())
+                self.assertEqual(sentinel_file_B.read_text(encoding="utf-8"), "unrelated run B data")
+
     def test_existing_database_migration(self):
         """Verify that opening an existing database with older schema auto-migrates safely."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -339,6 +433,91 @@ class ReportRegenerationTests(unittest.TestCase):
             new_record = get_run_record("new-run-1", db_path)
             self.assertIsNotNone(new_record)
             self.assertEqual(json.loads(new_record["flow_graph_json"]), [["https://new.test", "https://new.test/dash"]])
+
+    def test_finding4_adaptive_telemetry_and_attempts_survive_regeneration(self):
+        """Verify that adaptive telemetry and execution attempt details are preserved across report regeneration."""
+        import os
+        import unittest.mock as mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "runs.sqlite")
+            req = RunRequest(url="https://app.test", application_name="AdaptiveApp")
+            result = RunResult(
+                request=req,
+                run_id="run-adaptive-regen-1",
+                status="completed",
+                output_dir=tmp,
+            )
+            result.adaptive_telemetry = {
+                "iterations_completed": 3,
+                "termination_reason": "budget_exhausted",
+                "budget_consumption": {"iterations": 3, "budget": 3},
+                "defect_signatures": ["sig_login_failure"],
+                "flaky_signatures": [],
+            }
+            attempt1 = TestExecutionAttempt(
+                attempt_id="att-1",
+                run_id="run-adaptive-regen-1",
+                test_id="TC-AUTH-1",
+                application_name="AdaptiveApp",
+                test_signature="sig_login_failure",
+                iteration=1,
+                attempt_number=1,
+                status="failed",
+                failure_reason="Expected dashboard but stayed on login",
+                failure_diagnosis="assertion_failure",
+            )
+            attempt2 = TestExecutionAttempt(
+                attempt_id="att-2",
+                run_id="run-adaptive-regen-1",
+                test_id="TC-AUTH-1",
+                application_name="AdaptiveApp",
+                test_signature="sig_login_failure",
+                iteration=2,
+                attempt_number=2,
+                status="failed",
+                failure_reason="Expected dashboard but stayed on login",
+                failure_diagnosis="assertion_failure",
+            )
+            result.execution_attempts = [attempt1, attempt2]
+
+            # 1. Persist the adaptive run to database
+            save_run(result, db_path)
+
+            # Ensure artifact directory does not exist on disk
+            run_dir = Path(tmp) / "run-adaptive-regen-1"
+            self.assertFalse(run_dir.exists())
+
+            # 2. Recover the run from database-only artifacts
+            with mock.patch("qa_agent.core.database._DEFAULT_DB", db_path):
+                with mock.patch.dict(os.environ, {"QA_OUTPUT_DIR": tmp}):
+                    recovered_dir = _recover_artifacts("run-adaptive-regen-1")
+                    self.assertTrue(recovered_dir.exists())
+
+                    # 3. Regenerate report
+                    report_json_path = recovered_dir / "report.json"
+                    self.assertTrue(report_json_path.exists())
+
+                    # 4. Verify telemetry and execution attempts survive serialization and regeneration
+                    report_data = json.loads(report_json_path.read_text(encoding="utf-8"))
+
+                    # Telemetry verified
+                    self.assertIn("adaptive_telemetry", report_data)
+                    telemetry = report_data["adaptive_telemetry"]
+                    self.assertEqual(telemetry.get("iterations_completed"), 3)
+                    self.assertEqual(telemetry.get("termination_reason"), "budget_exhausted")
+                    self.assertEqual(telemetry.get("budget_consumption", {}).get("iterations"), 3)
+                    self.assertEqual(telemetry.get("defect_signatures"), ["sig_login_failure"])
+
+                    # Attempts verified
+                    self.assertIn("execution_attempts", report_data)
+                    attempts = report_data["execution_attempts"]
+                    self.assertEqual(len(attempts), 2)
+                    self.assertEqual(attempts[0]["attempt_id"], "att-1")
+                    self.assertEqual(attempts[0]["test_signature"], "sig_login_failure")
+                    self.assertEqual(attempts[0]["failure_diagnosis"], "assertion_failure")
+                    self.assertEqual(attempts[1]["attempt_id"], "att-2")
+                    self.assertEqual(attempts[1]["iteration"], 2)
 
 
 if __name__ == "__main__":

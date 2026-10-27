@@ -4,6 +4,8 @@ import FindingsTable from './FindingsTable'
 import ChatInterface from './ChatInterface'
 import AccessibilityScore from './AccessibilityScore'
 import FlowGraph from './FlowGraph'
+import FunctionalTestsView from './FunctionalTestsView'
+import CoverageView from './CoverageView'
 
 function artifactUrl(path, runId) {
   if (!path) return ''
@@ -26,7 +28,7 @@ export default function RunDetail() {
   const [loading, setLoading] = useState(true)
   const [activeTab, setActiveTab] = useState(() => {
     const tab = new URLSearchParams(location.search).get('tab')
-    return ['findings', 'visual', 'flow', 'accessibility', 'chat'].includes(tab) ? tab : 'findings'
+    return ['findings', 'tests', 'coverage', 'visual', 'flow', 'accessibility', 'chat'].includes(tab) ? tab : 'findings'
   })
 
   useEffect(() => {
@@ -38,7 +40,7 @@ export default function RunDetail() {
 
   useEffect(() => {
     const tab = new URLSearchParams(location.search).get('tab')
-    if (['findings', 'visual', 'flow', 'accessibility', 'chat'].includes(tab)) {
+    if (['findings', 'tests', 'coverage', 'visual', 'flow', 'accessibility', 'chat'].includes(tab)) {
       setActiveTab(tab)
     }
   }, [location.search])
@@ -56,15 +58,26 @@ export default function RunDetail() {
   const pages = run.pages || []
   const findings = run.findings || []
   const metrics = run.metrics || {}
-  const avgLoad = metrics.average_load_ms || 0
-  const avgLcp = pages.length ? pages.reduce((s, p) => s + (p.metrics?.lcp_ms || 0), 0) / pages.length : 0
-  const avgTti = pages.length ? pages.reduce((s, p) => s + (p.metrics?.tti_ms || 0), 0) / pages.length : 0
+  const avgLoadVal = metrics.average_load_ms
+  const avgLoadStr = (avgLoadVal !== null && avgLoadVal !== undefined && typeof avgLoadVal === 'number') ? `${avgLoadVal.toFixed(0)} ms` : 'N/A'
+  const lcpPages = pages.filter(p => p.metrics?.lcp_ms !== null && p.metrics?.lcp_ms !== undefined && typeof p.metrics?.lcp_ms === 'number')
+  const avgLcpStr = lcpPages.length ? `${(lcpPages.reduce((s, p) => s + p.metrics.lcp_ms, 0) / lcpPages.length).toFixed(0)} ms` : 'N/A'
+  const ttiPages = pages.filter(p => p.metrics?.tti_ms !== null && p.metrics?.tti_ms !== undefined && typeof p.metrics?.tti_ms === 'number')
+  const avgTtiStr = ttiPages.length ? `${(ttiPages.reduce((s, p) => s + p.metrics.tti_ms, 0) / ttiPages.length).toFixed(0)} ms` : 'N/A'
+  const risk = run.risk_assessment
+  const hasRisk = risk && (typeof risk.score === 'number' || Boolean(risk.level))
+  const riskScoreStr = hasRisk ? (typeof risk.score === 'number' ? `${risk.score}` : (risk.level || 'N/A')) : 'N/A'
 
   const critHigh = findings.filter(f => ['Critical', 'High'].includes(f.severity)).length
   const medium = findings.filter(f => f.severity === 'Medium').length
+  const testCases = run.test_cases || []
+  const passedTests = testCases.filter(t => t.status === 'passed').length
+  const failedTests = testCases.filter(t => t.status === 'failed').length
 
   const TABS = [
     { id: 'findings', label: `🔍 Findings (${findings.length})` },
+    { id: 'tests', label: `🧪 Test Cases (${testCases.length})` },
+    { id: 'coverage', label: '📊 Coverage Intelligence' },
     { id: 'visual', label: `🖼 Visual (${pages.filter(p => p.screenshot || p.dark_screenshot).length})` },
     { id: 'flow', label: '🗺 Flow Graph' },
     { id: 'accessibility', label: '♿ Accessibility' },
@@ -101,15 +114,22 @@ export default function RunDetail() {
       {/* Stat cards */}
       <div className="stat-grid">
         <div className="stat-card"><div className="value">{pages.length}</div><div className="label">Pages Explored</div></div>
+        <div className="stat-card">
+          <div className="value" style={{ color: failedTests > 0 ? 'var(--danger)' : 'var(--success)' }}>
+            {passedTests} / {testCases.length}
+          </div>
+          <div className="label">Tests Passed</div>
+        </div>
         <div className="stat-card"><div className="value" style={{ color: critHigh > 0 ? 'var(--danger)' : 'var(--success)' }}>{critHigh}</div><div className="label">Critical / High</div></div>
         <div className="stat-card"><div className="value" style={{ color: medium > 0 ? 'var(--warning)' : 'var(--success)' }}>{medium}</div><div className="label">Medium</div></div>
-        <div className="stat-card"><div className="value">{avgLoad.toFixed(0)} ms</div><div className="label">Avg Load</div></div>
-        <div className="stat-card"><div className="value">{avgLcp.toFixed(0)} ms</div><div className="label">Avg LCP</div></div>
-        <div className="stat-card"><div className="value">{avgTti.toFixed(0)} ms</div><div className="label">Avg TTI</div></div>
+        <div className="stat-card"><div className="value">{avgLoadStr}</div><div className="label">Avg Load</div></div>
+        <div className="stat-card"><div className="value">{avgLcpStr}</div><div className="label">Avg LCP</div></div>
+        <div className="stat-card"><div className="value">{avgTtiStr}</div><div className="label">Avg TTI</div></div>
         <div className="stat-card">
           <div className="value">{run.accessibility_score !== null && run.accessibility_score !== undefined && typeof run.accessibility_score === 'number' ? run.accessibility_score.toFixed(0) : 'N/A'}</div>
           <div className="label">A11y Score / 100</div>
         </div>
+        <div className="stat-card"><div className="value">{riskScoreStr}</div><div className="label">Risk Score</div></div>
         <div className="stat-card"><div className="value">{(metrics.run_duration_s || 0).toFixed(1)}s</div><div className="label">Run Duration</div></div>
       </div>
 
@@ -124,6 +144,10 @@ export default function RunDetail() {
 
       {/* Tab content */}
       {activeTab === 'findings' && <FindingsTable findings={findings} />}
+
+      {activeTab === 'tests' && (
+        <FunctionalTestsView testCases={testCases} runId={runId} />
+      )}
 
       {activeTab === 'visual' && (
         <div>
@@ -202,6 +226,10 @@ export default function RunDetail() {
 
       {activeTab === 'accessibility' && (
         <AccessibilityScore score={run.accessibility_score} findings={findings} pages={pages} />
+      )}
+
+      {activeTab === 'coverage' && (
+        <CoverageView coverage={run.coverage} runId={runId} />
       )}
 
       {activeTab === 'chat' && <ChatInterface runId={runId} />}

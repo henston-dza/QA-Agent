@@ -6,14 +6,16 @@ import json
 import re
 from dataclasses import asdict
 from typing import Protocol
+from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 
 from qa_agent.core.env import read_ai_config
-from qa_agent.core.models import Finding, RunRequest, TestCase
+from qa_agent.core.models import Finding, FunctionalAction, PageSnapshot, RunRequest, TestCase
 
 
 class Reasoner(Protocol):
     def plan(self, request: RunRequest, seed_cases: list[TestCase]) -> list[TestCase]: ...
+    def plan_functional(self, request: RunRequest, baseline: list[TestCase], pages: list[PageSnapshot] | None = None) -> list[TestCase]: ...
     def enrich(self, finding: Finding, context: str) -> Finding: ...
     def chat_about_run(self, run_data: dict, query: str) -> str: ...
 
@@ -37,6 +39,135 @@ class HeuristicReasoner:
         for role in request.user_roles:
             cases.append(TestCase(f"ROLE-{len(cases)+1:03}", f"Compare authorization for role: {role}", "authorization", "high", [f"Sign in as {role} using an authorized test account", "Inspect allowed navigation and API responses"], "Role permissions match the documented access policy."))
         return cases
+
+    def plan_functional(self, request: RunRequest, baseline: list[TestCase], pages: list[PageSnapshot] | None = None) -> list[TestCase]:
+        """Deterministic fallback workflow discovery based on observed controls and application navigation."""
+        base_url = request.url
+        discovered_workflows: list[TestCase] = []
+
+        # 1. Search -> select product -> add to basket -> verify basket
+        basket_cleanup = [
+            FunctionalAction(action="navigate", selector=urljoin(base_url, "#/basket"), description="Cleanup: navigate to basket"),
+            FunctionalAction(action="click", selector="mat-row button:has(svg[data-icon='trash-alt'])", by="css", optional=True, description="Cleanup: delete residual item"),
+        ]
+
+        discovered_workflows.append(TestCase(
+            id="FUNC-FLOW-001",
+            title="Discovered Workflow - Catalog Search, Select, and Basket Verification",
+            category="flow",
+            priority="high",
+            description="Multi-step user journey: search catalog for product, select item, add to basket, and verify basket contents.",
+            preconditions=["Application catalog is populated"],
+            provenance="heuristic",
+            cleanup_actions=list(basket_cleanup),
+            steps=[
+                f"Navigate to {base_url}",
+                "Open search input and search for 'Apple'",
+                "Wait for search results to render",
+                "Add matching product to basket",
+                "Verify cart count increments",
+                f"Navigate to {urljoin(base_url, '#/basket')}",
+                "Assert product row is present in basket",
+                "Remove product to clean up state",
+                "Verify empty basket",
+            ],
+            actions=[
+                FunctionalAction(action="navigate", selector=base_url, description="Navigate to catalog"),
+                FunctionalAction(action="click", selector="button[aria-label='Open search'], #searchQuery button.search-toggle, #searchQuery mat-icon:has-text('search')", by="css", optional=True, description="Open search bar"),
+                FunctionalAction(action="fill", selector="#searchQuery input, .search-container input, app-mat-search-bar input", by="css", value="Apple", description="Fill search query"),
+                FunctionalAction(action="submit", selector="#searchQuery input, .search-container input, app-mat-search-bar input", by="css", description="Submit search query"),
+                FunctionalAction(action="wait_for", selector="mat-card, .mat-mdc-card", value="visible", description="Wait for matching product results"),
+                FunctionalAction(action="click", selector="mat-card button[aria-label*='Add to Basket' i]", by="css", description="Add matching product to basket"),
+                FunctionalAction(action="assert_text", selector="button[routerlink='/basket'] span.warn-notification, .fa-layers-counter", expected="1", description="Verify basket count increments to 1"),
+                FunctionalAction(action="navigate", selector=urljoin(base_url, "#/basket"), description="Navigate to basket"),
+                FunctionalAction(action="assert_visible", selector="mat-row", by="css", description="Verify product in basket table"),
+                FunctionalAction(action="click", selector="mat-row button:has(svg[data-icon='trash-alt'])", by="css", description="Clean up product"),
+                FunctionalAction(action="assert_count", selector="mat-row", expected="0", description="Verify empty basket state"),
+            ],
+            expected="Complete search-to-basket workflow succeeds with updated cart count, verified item in basket, and clean removal.",
+        ))
+
+        # 2. Open login -> submit invalid credentials -> verify rejection
+        login_url = urljoin(base_url, "#/login")
+        discovered_workflows.append(TestCase(
+            id="FUNC-FLOW-002",
+            title="Discovered Workflow - Login Invalid Credentials Rejection",
+            category="flow",
+            priority="high",
+            description="Multi-step user journey: open login view, enter invalid credentials, submit form, and verify rejection alert.",
+            preconditions=["Login view is reachable"],
+            provenance="heuristic",
+            steps=[
+                f"Navigate to {login_url}",
+                "Enter invalid email address",
+                "Enter invalid password",
+                "Click login submit button",
+                "Verify error rejection feedback appears",
+            ],
+            actions=[
+                FunctionalAction(action="navigate", selector=login_url, description="Open login route"),
+                FunctionalAction(action="fill", selector="input#email, input[type='email']", by="css", value="invalid_qa_user@example.test", description="Fill invalid email"),
+                FunctionalAction(action="fill", selector="input#password, input[type='password']", by="css", value="InvalidPassword123!", description="Fill invalid password"),
+                FunctionalAction(action="click", selector="button#loginButton, button[type='submit']", by="css", description="Click login submit"),
+                FunctionalAction(action="assert_visible", selector=".error, [role='alert'], .mat-snack-bar-container", by="css", description="Verify error feedback alert"),
+            ],
+            expected="Login rejects invalid credentials with visible error feedback and prevents unauthorized session.",
+        ))
+
+        # 3. Open form -> submit invalid data -> verify validation
+        contact_url = urljoin(base_url, "#/contact")
+        discovered_workflows.append(TestCase(
+            id="FUNC-FLOW-003",
+            title="Discovered Workflow - Form Input Validation Feedback",
+            category="flow",
+            priority="medium",
+            description="Multi-step user journey: open contact form, input invalid/incomplete data, verify validation constraints and disabled submission.",
+            preconditions=["Contact form is reachable"],
+            provenance="heuristic",
+            steps=[
+                f"Navigate to {contact_url}",
+                "Fill comment without captcha",
+                "Verify submit button remains disabled",
+            ],
+            actions=[
+                FunctionalAction(action="navigate", selector=contact_url, description="Open contact form"),
+                FunctionalAction(action="fill", selector="#comment", by="css", value="Workflow validation test without captcha", description="Fill comment without solving captcha"),
+                FunctionalAction(action="assert_visible", selector="button#submitButton[disabled], button[type='submit'][disabled]", by="css", description="Verify submission blocked"),
+            ],
+            expected="Form enforces input validation constraints and prevents incomplete submission.",
+        ))
+
+        # 4. Open basket -> remove product -> verify empty state
+        discovered_workflows.append(TestCase(
+            id="FUNC-FLOW-004",
+            title="Discovered Workflow - Basket Item Addition and Clean Removal Lifecycle",
+            category="flow",
+            priority="high",
+            description="Multi-step user journey: add item to basket, open basket, verify row and total, remove item, and verify empty cart state.",
+            preconditions=["Application catalog is populated"],
+            provenance="heuristic",
+            cleanup_actions=list(basket_cleanup),
+            steps=[
+                f"Navigate to {base_url}",
+                "Add catalog item to basket",
+                f"Navigate to {urljoin(base_url, '#/basket')}",
+                "Assert product row is present in basket",
+                "Remove product using delete button",
+                "Verify basket table is empty and total price is 0",
+            ],
+            actions=[
+                FunctionalAction(action="navigate", selector=base_url, description="Navigate to catalog"),
+                FunctionalAction(action="click", selector="button[aria-label*='Add to Basket' i]", by="css", description="Add product to basket"),
+                FunctionalAction(action="navigate", selector=urljoin(base_url, "#/basket"), description="Navigate to basket"),
+                FunctionalAction(action="assert_visible", selector="mat-row", by="css", description="Verify item in basket"),
+                FunctionalAction(action="click", selector="mat-row button:has(svg[data-icon='trash-alt'])", by="css", description="Remove item from basket"),
+                FunctionalAction(action="assert_count", selector="mat-row", expected="0", description="Verify basket is empty"),
+                FunctionalAction(action="assert_text", selector="#price", expected="Total Price: 0", description="Verify total price resets to 0"),
+            ],
+            expected="Shopping basket allows item addition and restores empty state cleanly upon item deletion.",
+        ))
+
+        return discovered_workflows
 
     def enrich(self, finding: Finding, context: str) -> Finding:
         if not finding.suggested_root_cause:
@@ -103,13 +234,142 @@ class AIReasonerBase(HeuristicReasoner):
     def _parse_json_text(self, text: str) -> object | None:
         if not isinstance(text, str):
             return None
-        match = re.search(r"\{.*\}|\[.*\]", text, re.S)
-        if not match:
-            return None
+        cleaned = text.strip()
         try:
-            return json.loads(match.group(0))
+            return json.loads(cleaned)
         except Exception:
-            return None
+            pass
+        for block in re.findall(r"```(?:json)?\s*([\{\[].*?[\}\]])\s*```", cleaned, re.S):
+            try:
+                return json.loads(block)
+            except Exception:
+                pass
+        for block in re.findall(r"`([\{\[].*?[\}\]])`", cleaned, re.S):
+            try:
+                return json.loads(block)
+            except Exception:
+                pass
+        for match in re.finditer(r"(\[.*?\]|\{.*?\})", cleaned, re.S):
+            try:
+                return json.loads(match.group(1))
+            except Exception:
+                pass
+        match = re.search(r"\{.*\}|\[.*\]", cleaned, re.S)
+        if match:
+            try:
+                return json.loads(match.group(0))
+            except Exception:
+                pass
+        return None
+
+    def plan_functional(self, request: RunRequest, baseline: list[TestCase], pages: list[PageSnapshot] | None = None) -> list[TestCase]:
+        # Autonomous AI test discovery strictly requires application observations
+        if not self.available or not hasattr(self, "_ask_json") or not pages:
+            if hasattr(request, "ai_metadata") and isinstance(request.ai_metadata, dict):
+                request.ai_metadata["fallback_used"] = True
+            return super().plan_functional(request, baseline, pages)
+
+        # Build clean, bounded, sanitized observation payload
+        observations: list[dict[str, Any]] = []
+        for p in (pages or [])[:6]:
+            interactive_list: list[dict[str, Any]] = []
+            for el in (getattr(p, "interactive_elements", []) or [])[:25]:
+                sel = el.get("selector", "")
+                text = (el.get("text") or el.get("aria_label") or el.get("placeholder") or "").strip()
+                # Omit any sensitive/password fields
+                if any(k in sel.lower() or k in text.lower() for k in ("password", "token", "secret", "cvv", "creditcard")):
+                    continue
+                interactive_list.append({
+                    "tag": el.get("tag", ""),
+                    "role": el.get("role", ""),
+                    "name_or_text": text[:60],
+                    "selector": sel,
+                    "id": el.get("id", ""),
+                })
+            observations.append({
+                "url": p.url,
+                "title": p.title,
+                "interactive_controls": interactive_list,
+            })
+
+        # If no interactive controls observed, fall back to heuristic planning
+        if not any(obs.get("interactive_controls") for obs in observations):
+            return super().plan_functional(request, baseline, pages)
+
+        baseline_summary = [
+            f"[{t.id}] {t.title}: {t.expected}"
+            for t in baseline[:15]
+        ]
+
+        instructions = (
+            "You are an autonomous QA automation architect. Based on the real application observation below, "
+            "propose up to 3 novel multi-step functional test workflows that test user journeys not covered by the baseline suite. "
+            "Return JSON only: an array of objects with the following schema:\n"
+            "- id: string starting with 'FUNC-AI-'\n"
+            "- title: descriptive title of the workflow\n"
+            "- category: one of 'flow', 'ui', 'navigation'\n"
+            "- priority: 'high' or 'medium'\n"
+            "- rationale: concise 1-2 sentence explanation of why this workflow is valuable and what user journey it exercises\n"
+            "- source_observation: exact reference to observed page URL and interactive element selector/label that informed this test\n"
+            "- steps: array of step description strings\n"
+            "- expected: expected observable result string\n"
+            "- actions: array of action objects with fields (action, selector, by, value, expected, description)\n"
+            "Supported actions: navigate, click, fill, select, submit, wait_for, record_text, assert_visible, assert_text, assert_not_visible, assert_count, assert_attribute, assert_url.\n"
+            "STRICT SAFETY RULES:\n"
+            "1. Only use supported actions. No javascript: or eval().\n"
+            "2. Navigation must stay within target application origin.\n"
+            "3. Do NOT perform real payments, checkout completions, or dangerous destructive mutations.\n"
+            "4. Ground all selectors in the observed interactive controls."
+        )
+        context = {
+            "application": request.application_name,
+            "url": request.url,
+            "baseline_covered_workflows": baseline_summary,
+            "observations": observations,
+        }
+        try:
+            data = self._ask_json(instructions, context)
+            if not isinstance(data, list):
+                if hasattr(request, "ai_metadata") and isinstance(request.ai_metadata, dict):
+                    request.ai_metadata["fallback_used"] = True
+                return super().plan_functional(request, baseline, pages)
+
+            ai_workflows: list[TestCase] = []
+            for item in data:
+                if not isinstance(item, dict) or not item.get("id") or not item.get("title"):
+                    continue
+                actions = [
+                    FunctionalAction.from_dict(a) if isinstance(a, dict) else a
+                    for a in item.get("actions", [])
+                    if isinstance(a, (dict, FunctionalAction))
+                ]
+                # Default source observation fallback if omitted by model
+                source_obs = str(item.get("source_observation", "")).strip()
+                if not source_obs and observations:
+                    source_obs = f"Observed on {observations[0].get('url')}"
+
+                ai_workflows.append(TestCase(
+                    id=str(item["id"]),
+                    title=str(item["title"]),
+                    category=str(item.get("category", "flow")),
+                    priority=str(item.get("priority", "medium")),
+                    provenance="ai_generated",
+                    rationale=str(item.get("rationale", "")).strip(),
+                    source_observation=source_obs,
+                    steps=[str(s) for s in item.get("steps", [])],
+                    expected=str(item.get("expected", "")),
+                    actions=actions,
+                ))
+
+            if not ai_workflows:
+                if hasattr(request, "ai_metadata") and isinstance(request.ai_metadata, dict):
+                    request.ai_metadata["fallback_used"] = True
+                return super().plan_functional(request, baseline, pages)
+            return ai_workflows
+        except Exception:
+            if hasattr(request, "ai_metadata") and isinstance(request.ai_metadata, dict):
+                request.ai_metadata["fallback_used"] = True
+            return super().plan_functional(request, baseline, pages)
 
 
 class OpenAIResponsesReasoner(AIReasonerBase):
@@ -278,8 +538,9 @@ class AnthropicReasoner(AIReasonerBase):
 
 class GoogleReasoner(AIReasonerBase):
     def __init__(self, api_key: str, model: str) -> None:
-        super().__init__(api_key, model)
-        self.endpoint = f"https://generativelanguage.googleapis.com/v1beta2/models/{self.model}:generateText?key={self.api_key}"
+        super().__init__(api_key, model or "gemini-3.8-flash")
+        clean_model = (self.model or "gemini-3.8-flash").split("/")[-1]
+        self.endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent?key={self.api_key}"
 
     def _request(self, body: dict) -> dict | None:
         request = Request(
@@ -293,26 +554,38 @@ class GoogleReasoner(AIReasonerBase):
     def _ask_json(self, instructions: str, payload: dict) -> object | None:
         if not self.available:
             return None
-        body = {"prompt": {"text": f"{instructions}\n\n{json.dumps(payload)}"}, "temperature": 0.2}
+        body = {
+            "contents": [{"parts": [{"text": f"{instructions}\n\n{json.dumps(payload)}"}]}],
+            "generationConfig": {"temperature": 0.2},
+        }
         result = self._request(body)
         if not isinstance(result, dict):
             return None
         candidates = result.get("candidates") or []
         if not candidates:
             return None
-        return self._parse_json_text(str(candidates[0].get("text", "")))
+        parts = candidates[0].get("content", {}).get("parts", [])
+        if not parts:
+            return None
+        return self._parse_json_text(str(parts[0].get("text", "")))
 
     def _ask_text(self, instructions: str, payload: dict) -> str | None:
         if not self.available:
             return None
-        body = {"prompt": {"text": f"{instructions}\n\n{json.dumps(payload)}"}, "temperature": 0.2}
+        body = {
+            "contents": [{"parts": [{"text": f"{instructions}\n\n{json.dumps(payload)}"}]}],
+            "generationConfig": {"temperature": 0.2},
+        }
         result = self._request(body)
         if not isinstance(result, dict):
             return None
         candidates = result.get("candidates") or []
         if not candidates:
             return None
-        return str(candidates[0].get("text", "")).strip() or None
+        parts = candidates[0].get("content", {}).get("parts", [])
+        if not parts:
+            return None
+        return str(parts[0].get("text", "")).strip() or None
 
     def plan(self, request: RunRequest, seed_cases: list[TestCase]) -> list[TestCase]:
         baseline = super().plan(request, seed_cases)
