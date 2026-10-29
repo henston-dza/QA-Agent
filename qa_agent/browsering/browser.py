@@ -7,6 +7,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
+import time
 from typing import Protocol
 from urllib.parse import urldefrag, urljoin
 
@@ -52,7 +53,7 @@ _INIT_SCRIPT = (
 # ---------------------------------------------------------------------------
 # DOM evaluation expression — returns one large object per page visit
 # ---------------------------------------------------------------------------
-_DOM_EVAL = """() => {
+_DOM_EVAL = r"""() => {
     const _escape = id => { try { return CSS.escape(id); } catch(e){ return id; } };
     return {
         title: document.title,
@@ -123,31 +124,67 @@ _DOM_EVAL = """() => {
             const seen = new Set();
             const elements = [...document.querySelectorAll('button, a[href], input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], mat-card, .mat-card')];
             for (const el of elements) {
-                if (items.length >= 35) break;
+                if (items.length >= 100) break;
                 const type = (el.getAttribute('type') || '').toLowerCase();
                 if (type === 'password') continue;
                 const tag = el.tagName.toLowerCase();
                 const id = el.id ? '#' + el.id : '';
+                const cleanId = el.id || '';
                 const name = el.getAttribute('name') || '';
                 const ariaLabel = (el.getAttribute('aria-label') || '').trim();
                 const placeholder = (el.getAttribute('placeholder') || '').trim();
                 const role = el.getAttribute('role') || '';
                 const text = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60);
-                const routerLink = el.getAttribute('routerlink') || '';
+                const routerLink = el.getAttribute('routerlink') || el.getAttribute('ng-reflect-router-link') || '';
                 const href = (el.getAttribute('href') || '').trim();
-                const key = `${tag}|${id}|${name}|${ariaLabel}|${text}`;
+                const testId = el.getAttribute('data-testid') || el.getAttribute('data-test') || el.getAttribute('data-cy') || el.getAttribute('data-qa') || '';
+                const dataIcon = el.getAttribute('data-icon') || '';
+
+                const attributes = {};
+                if (routerLink) { attributes['routerlink'] = routerLink; attributes['router_link'] = routerLink; }
+                if (testId) { attributes['data-testid'] = testId; attributes['data_testid'] = testId; }
+                if (ariaLabel) { attributes['aria-label'] = ariaLabel; attributes['aria_label'] = ariaLabel; }
+                if (role) { attributes['role'] = role; }
+                if (name) { attributes['name'] = name; }
+                if (cleanId) { attributes['id'] = cleanId; }
+                if (type) { attributes['type'] = type; }
+                if (href) { attributes['href'] = href; }
+                if (placeholder) { attributes['placeholder'] = placeholder; }
+                if (dataIcon) { attributes['data-icon'] = dataIcon; }
+
+                let sel = '';
+                if (cleanId) {
+                    sel = '#' + cleanId;
+                } else if (testId) {
+                    sel = `${tag}[data-testid='${testId}']`;
+                } else if (name) {
+                    sel = `${tag}[name='${name}']`;
+                } else if (routerLink) {
+                    sel = `${tag}[routerlink='${routerLink}']`;
+                } else if (ariaLabel) {
+                    sel = `${tag}[aria-label*='${ariaLabel.slice(0, 25)}' i]`;
+                } else if (href && (href.startsWith('#') || href.startsWith('/'))) {
+                    sel = `${tag}[href='${href}']`;
+                } else if (role && text && text.length > 2 && text.length < 25) {
+                    sel = `${tag}[role='${role}']`;
+                }
+
+                const key = `${tag}|${cleanId}|${name}|${ariaLabel}|${routerLink}|${testId}|${text.slice(0, 30)}`;
                 if (seen.has(key)) continue;
                 seen.add(key);
                 items.push({
                     tag,
-                    selector: id || (name ? `${tag}[name='${name}']` : (ariaLabel ? `${tag}[aria-label*='${ariaLabel.slice(0, 20)}' i]` : '')),
-                    id,
+                    selector: sel,
+                    id: cleanId,
                     name,
                     role,
                     aria_label: ariaLabel,
                     placeholder,
                     text: text.slice(0, 40),
                     router_link: routerLink,
+                    routerlink: routerLink,
+                    data_testid: testId,
+                    attributes,
                     href: href.startsWith('#') || href.startsWith('/') ? href : '',
                     disabled: el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true'
                 });
@@ -157,6 +194,67 @@ _DOM_EVAL = """() => {
     };
 }"""
 
+
+def _wait_for_page_readiness(page: Any, max_wait_ms: int = 1500) -> None:
+    """Bounded, configurable DOM-readiness strategy.
+
+    - Waits for document load state with a short bounded timeout.
+    - Safely dismisses non-consequential overlays and welcome modals (e.g. Juice Shop dialogs).
+    - Checks for dynamic SPA DOM stabilization without requiring networkidle unconditionally.
+    - Gracefully handles pages with 0 interactive elements.
+    """
+    try:
+        page.wait_for_load_state("load", timeout=min(800, max_wait_ms))
+    except Exception:
+        pass
+
+    # Safe overlay dismissal: strictly limited to non-consequential informational modals and cookie notices
+    safe_dismiss_selectors = [
+        "button[aria-label='Close Welcome Banner']",
+        "button[aria-label*='Close Welcome Banner' i]",
+        "app-welcome-banner button[aria-label*='Close' i]",
+        "button.close-dialog",
+        "a[aria-label='dismiss cookie message']",
+        "button[aria-label='dismiss cookie message']",
+        "a.cc-btn.cc-dismiss",
+        "button.cc-btn",
+        "button:has-text('Me want it!')",
+        "button:has-text('Got it')",
+    ]
+
+    dismissed = False
+    for sel in safe_dismiss_selectors:
+        try:
+            loc = page.locator(sel)
+            if loc.count() > 0:
+                vis = loc.locator("visible=true")
+                target = vis.first if vis.count() > 0 else loc.first
+                if target.is_visible(timeout=100):
+                    target.click(timeout=500)
+                    dismissed = True
+        except Exception:
+            pass
+
+    if dismissed:
+        try:
+            page.wait_for_timeout(250)
+        except Exception:
+            pass
+
+    # Stability polling: wait up to max_wait_ms for interactive elements to appear and stabilize
+    start_t = time.perf_counter()
+    last_count = -1
+    while (time.perf_counter() - start_t) * 1000 < max_wait_ms:
+        try:
+            count = page.evaluate("""() => {
+                return document.querySelectorAll('button, a[href], input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], mat-card, .mat-card').length;
+            }""")
+            if count > 0 and count == last_count:
+                break
+            last_count = count
+            page.wait_for_timeout(100)
+        except Exception:
+            break
 
 
 class PlaywrightBrowser:
@@ -460,7 +558,7 @@ class PlaywrightBrowser:
             cpu_proc = start_cpu_measurement()
             try:
                 response = page.goto(url, wait_until="domcontentloaded")
-                page.wait_for_timeout(150)
+                _wait_for_page_readiness(page)
             except Exception as nav_err:
                 finish_cpu_measurement(cpu_proc)
                 if not snapshots:

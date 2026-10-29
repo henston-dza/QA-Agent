@@ -838,6 +838,28 @@ class AdaptiveExecutionEngine:
                     if target_url:
                         route_errors[target_url] += 1
 
+                # Reconcile newly discovered pages from executed test into pages, result.pages, and nodes
+                for snap in getattr(tc_to_run, "discovered_pages", []) or []:
+                    snap_norm = canonical_state_url(snap.url, base_url)
+                    if snap_norm and same_origin(snap_norm, base_url):
+                        if snap_norm not in {canonical_state_url(p.url, base_url) for p in pages}:
+                            pages.append(snap)
+                        if snap_norm not in {canonical_state_url(p.url, base_url) for p in result.pages}:
+                            result.pages.append(snap)
+                        if snap_norm not in nodes:
+                            nodes[snap_norm] = InteractionNode(
+                                id=snap_norm,
+                                url=snap_norm,
+                                title=snap.title or snap_norm,
+                                discovered=True,
+                                visited=True,
+                                interactive_elements=list(snap.interactive_elements),
+                                evidence_sources=[f"execution_discovery:{tc_to_run.id}"],
+                            )
+                        elif not nodes[snap_norm].interactive_elements and snap.interactive_elements:
+                            nodes[snap_norm].interactive_elements = list(snap.interactive_elements)
+                            nodes[snap_norm].visited = True
+
                 # Update interaction graph & coverage state strictly from observed evidence
                 self._update_interaction_graph(nodes, edges, tc_to_run, base_url)
                 current_metrics = calculate_coverage_metrics(nodes, edges, executed_tests)

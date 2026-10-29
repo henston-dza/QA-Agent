@@ -26,10 +26,13 @@ from qa_agent.core.models import (
     AssertionResult,
     Evidence,
     FunctionalAction,
+    PageSnapshot,
     RunRequest,
     StepResult,
     TestCase,
 )
+from qa_agent.browsering.browser import _DOM_EVAL
+from qa_agent.logic.coverage import canonical_state_url
 from qa_agent.logic.safety import (
     SafetyError,
     is_workflow_mutation_authorized,
@@ -104,6 +107,8 @@ class FunctionalExecutor:
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
         self.step_timeout_ms = step_timeout_ms
         self.test_timeout_seconds = test_timeout_seconds
+        self.discovered_pages: list[PageSnapshot] = []
+        self._known_page_urls: set[str] = set()
 
     def execute_suite(self, test_cases: list[TestCase], browser: Any = None) -> list[TestCase]:
         """Execute all test cases in the suite using an isolated browser context per test."""
@@ -499,6 +504,30 @@ class FunctionalExecutor:
                 else:
                     first_fail = next(ar for ar in test.assertion_results if not ar.passed)
                     test.mark_failed(first_fail.message, f"Assertion failed: {first_fail.message}")
+
+            # Incremental discovery: snapshot visited page if it hasn't been discovered yet
+            if page:
+                try:
+                    curr_url = getattr(page, "url", "") or getattr(test, "page_url", "")
+                    if curr_url and same_origin(curr_url, self.request.url):
+                        norm_curr = canonical_state_url(curr_url, self.request.url)
+                        if norm_curr and norm_curr not in self._known_page_urls:
+                            self._known_page_urls.add(norm_curr)
+                            self._dismiss_overlays(page)
+                            dom = page.evaluate(_DOM_EVAL)
+                            snap = PageSnapshot(
+                                url=norm_curr,
+                                title=page.title() or norm_curr,
+                                status=200,
+                                interactive_elements=list(dom.get("interactiveElements", []) or []),
+                                links=list(dom.get("links", []) or []),
+                                forms=int(dom.get("forms", 0)),
+                                buttons=int(dom.get("buttons", 0)),
+                            )
+                            test.discovered_pages.append(snap)
+                            self.discovered_pages.append(snap)
+                except Exception:
+                    pass
 
             # Capture failure evidence if test failed or errored
             if test.status in ("failed", "error"):

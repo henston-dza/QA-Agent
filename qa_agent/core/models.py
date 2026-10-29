@@ -393,6 +393,7 @@ class TestCase:
     failure_diagnosis: str = ""
     rationale: str = ""
     source_observation: str = ""
+    discovered_pages: list[PageSnapshot] = field(default_factory=list)
 
     def mark_passed(self, actual: str = "") -> None:
         self.status = "passed"
@@ -462,6 +463,15 @@ class TestCase:
             "failure_diagnosis": self.failure_diagnosis,
             "rationale": self.rationale,
             "source_observation": self.source_observation,
+            "discovered_pages": [
+                {
+                    "url": getattr(p, "url", ""),
+                    "title": getattr(p, "title", ""),
+                    "status": getattr(p, "status", None),
+                    "interactive_elements": list(getattr(p, "interactive_elements", []) or []),
+                }
+                for p in self.discovered_pages
+            ],
         }
 
     @classmethod
@@ -496,6 +506,17 @@ class TestCase:
             Evidence.from_dict(e) if isinstance(e, dict) else e
             for e in raw_ev
         ]
+        raw_dp = data.get("discovered_pages") or []
+        discovered_pages = [
+            p if isinstance(p, PageSnapshot) else PageSnapshot(
+                url=p.get("url", ""),
+                title=p.get("title", ""),
+                status=p.get("status"),
+                interactive_elements=list(p.get("interactive_elements") or []),
+            )
+            for p in raw_dp
+            if isinstance(p, (PageSnapshot, dict))
+        ]
         return cls(
             id=str(data.get("id", "")),
             title=str(data.get("title", "")),
@@ -526,6 +547,7 @@ class TestCase:
             failure_diagnosis=str(data.get("failure_diagnosis", "")),
             rationale=str(data.get("rationale", "")),
             source_observation=str(data.get("source_observation", "")),
+            discovered_pages=discovered_pages,
         )
 
 

@@ -103,6 +103,8 @@ def extract_stable_element_id(el: dict[str, Any], url: str) -> str:
     tag = (el.get("tag") or "").lower()
     el_id = (el.get("id") or "").lstrip("#")
     name = el.get("name") or ""
+    testid = (el.get("data_testid") or el.get("data-testid") or "").strip()
+    rlink = (el.get("router_link") or el.get("routerlink") or "").strip()
     aria = (el.get("aria_label") or "").strip()
     role = el.get("role") or ""
     text = (el.get("text") or "").strip()
@@ -110,8 +112,12 @@ def extract_stable_element_id(el: dict[str, Any], url: str) -> str:
 
     if el_id:
         return f"{url}::{tag}#{el_id}"
+    if testid:
+        return f"{url}::{tag}[data-testid='{testid}']"
     if name:
         return f"{url}::{tag}[name='{name}']"
+    if rlink:
+        return f"{url}::{tag}[routerlink='{rlink}']"
     if aria:
         return f"{url}::{tag}[aria-label='{aria[:30]}']"
     if role and text:
@@ -121,6 +127,212 @@ def extract_stable_element_id(el: dict[str, Any], url: str) -> str:
     if text:
         return f"{url}::{tag}('{text[:20]}')"
     return f"{url}::{tag}"
+
+
+# ---------------------------------------------------------------------------
+# Robust Selector Normalization & Matching
+# ---------------------------------------------------------------------------
+
+def normalize_attr_value(val: str) -> str:
+    """Normalize attribute values: strip quotes, trim, normalize SPA routing slashes."""
+    if not val:
+        return ""
+    val = val.strip().strip("'\"")
+    if val.startswith("#/"):
+        val = "/" + val[2:]
+    return val.lower()
+
+
+def split_selector_list(selector: str) -> list[str]:
+    """Split comma-separated selector lists, respecting quotes and parentheses."""
+    raw_parts = []
+    current = []
+    in_quote = False
+    quote_char = ""
+    paren_depth = 0
+    for char in selector:
+        if char in ('"', "'"):
+            if not in_quote:
+                in_quote = True
+                quote_char = char
+            elif char == quote_char:
+                in_quote = False
+                quote_char = ""
+        elif char == '(' and not in_quote:
+            paren_depth += 1
+        elif char == ')' and not in_quote:
+            paren_depth = max(0, paren_depth - 1)
+        elif char == ',' and not in_quote and paren_depth == 0:
+            raw_parts.append("".join(current).strip())
+            current = []
+            continue
+        current.append(char)
+    if current:
+        raw_parts.append("".join(current).strip())
+    return [p for p in raw_parts if p]
+
+
+def extract_selector_components(selector: str) -> list[dict[str, Any]]:
+    """Parse a CSS selector into components (target tag, parent tag, id, attributes, raw)."""
+    sub_selectors = split_selector_list(selector)
+    components = []
+
+    for part in sub_selectors:
+        cleaned_part = re.sub(r"\s*>>\s*nth=\d+", "", part).strip()
+        tokens = cleaned_part.split()
+        target_token = tokens[-1] if tokens else cleaned_part
+        parent_token = tokens[-2] if len(tokens) >= 2 else None
+
+        target_tag_match = re.search(r"^([a-zA-Z0-9_-]+)", target_token)
+        target_tag = target_tag_match.group(1).lower() if target_tag_match else ""
+
+        parent_tag = ""
+        if parent_token:
+            ptm = re.search(r"^([a-zA-Z0-9_-]+)", parent_token)
+            parent_tag = ptm.group(1).lower() if ptm else ""
+
+        id_match = re.search(r"#([a-zA-Z0-9_-]+)", cleaned_part)
+        el_id = id_match.group(1).lower() if id_match else ""
+
+        attrs = []
+        attr_pattern = re.compile(
+            r"\[\s*([a-zA-Z0-9_-]+)\s*([*^$|~]?=)?\s*['\"]?([^'\"\]]*?)['\"]?\s*(?:i\s*)?\]",
+            re.IGNORECASE
+        )
+        for m in attr_pattern.finditer(cleaned_part):
+            raw_attr_name = m.group(1).lower()
+            attr_norm_name = raw_attr_name.replace("-", "").replace("_", "")
+            op = m.group(2) or "="
+            val = m.group(3) or ""
+            attrs.append({
+                "name": raw_attr_name,
+                "norm_name": attr_norm_name,
+                "op": op,
+                "val": val,
+                "norm_val": normalize_attr_value(val)
+            })
+
+        text_match = re.search(r":has-text\(['\"]?([^'\"]*?)['\"]?\)", cleaned_part, re.IGNORECASE)
+        text_val = text_match.group(1).strip().lower() if text_match else ""
+
+        has_match = re.search(r":has\((.*?)\)", cleaned_part, re.IGNORECASE)
+        has_content = has_match.group(1).strip() if has_match else ""
+
+        components.append({
+            "raw": cleaned_part,
+            "target_tag": target_tag,
+            "parent_tag": parent_tag,
+            "id": el_id,
+            "attrs": attrs,
+            "text": text_val,
+            "has_content": has_content,
+        })
+
+    return components
+
+
+def match_element_selector(comp: dict[str, Any], el: dict[str, Any]) -> tuple[bool, str]:
+    """Robust, conservative attribution of a selector component to an observed element."""
+    el_tag = (el.get("tag") or "").lower()
+    el_id = (el.get("id") or "").lstrip("#").lower()
+    el_name = (el.get("name") or "").lower()
+    el_aria = (el.get("aria_label") or "").strip().lower()
+    el_role = (el.get("role") or "").strip().lower()
+    el_text = (el.get("text") or "").strip().lower()
+    el_href = normalize_attr_value(el.get("href") or "")
+    el_rlink = normalize_attr_value(el.get("router_link") or el.get("routerlink") or "")
+    el_testid = (el.get("data_testid") or el.get("data-testid") or "").strip().lower()
+    el_sel = (el.get("selector") or "").strip().lower()
+    el_attrs = {k.lower().replace("-", "").replace("_", ""): normalize_attr_value(str(v)) for k, v in (el.get("attributes") or {}).items()}
+
+    raw = comp["raw"].strip().lower()
+
+    # 1. Exact selector equality
+    if el_sel and (raw == el_sel or raw.strip("'\"") == el_sel.strip("'\"")):
+        return True, "exact_selector_match"
+
+    # 2. Tag compatibility
+    candidate_tags = set()
+    if comp["target_tag"]:
+        candidate_tags.add(comp["target_tag"])
+    if comp["parent_tag"]:
+        candidate_tags.add(comp["parent_tag"])
+
+    interactive_tags = {"button", "input", "textarea", "a", "select"}
+    specified_interactive = candidate_tags.intersection(interactive_tags)
+    if specified_interactive and el_tag in interactive_tags and el_tag not in specified_interactive:
+        return False, f"tag_mismatch: selector targets {specified_interactive} but element is {el_tag}"
+
+    # 3. ID match
+    if comp["id"] and el_id:
+        if comp["id"] == el_id:
+            return True, f"id_match: #{el_id}"
+
+    # 4. Attribute matches (routerlink, data-testid, href, aria-label, name, role)
+    if comp["attrs"]:
+        matched_attrs = 0
+        for attr in comp["attrs"]:
+            a_name = attr["norm_name"]
+            val = attr["norm_val"]
+            op = attr["op"]
+
+            target_val = None
+            if a_name in ("routerlink", "router_link"):
+                target_val = el_rlink
+            elif a_name in ("datatestid", "data_testid", "testid", "cy", "test"):
+                target_val = el_testid
+            elif a_name in ("arialabel", "aria_label", "label"):
+                target_val = el_aria
+            elif a_name == "href":
+                target_val = el_href
+            elif a_name == "id":
+                target_val = el_id
+            elif a_name == "name":
+                target_val = el_name
+            elif a_name == "role":
+                target_val = el_role
+            elif a_name in el_attrs:
+                target_val = el_attrs[a_name]
+
+            if target_val:
+                if op == "=" and (target_val == val or (val in target_val and len(val) > 3)):
+                    matched_attrs += 1
+                elif op == "*=" and val in target_val:
+                    matched_attrs += 1
+                elif op == "^=" and target_val.startswith(val):
+                    matched_attrs += 1
+                elif op == "$=" and target_val.endswith(val):
+                    matched_attrs += 1
+
+        if matched_attrs > 0 and matched_attrs == len(comp["attrs"]):
+            return True, f"attributes_match: {len(comp['attrs'])} attributes satisfied"
+
+    # 5. Aria-label substring match
+    if el_aria and len(el_aria) > 3:
+        if el_aria in raw:
+            return True, f"aria_substring_match: '{el_aria}' in selector"
+
+    # 6. Text match (:has-text or exact text)
+    if comp["text"] and el_text:
+        if comp["text"] in el_text:
+            return True, f"text_match: '{comp['text']}'"
+
+    # 7. Bare tag match (e.g. 'textarea' matching tag 'textarea' when no other attributes specified)
+    if comp["target_tag"] and not comp["attrs"] and not comp["id"] and not comp["text"]:
+        if comp["target_tag"] == el_tag:
+            return True, f"tag_match: {el_tag}"
+
+    # 8. :has() selector matching
+    if comp["has_content"] and el_tag in ("button", "a"):
+        has_sub = extract_selector_components(comp["has_content"])
+        for h_comp in has_sub:
+            for h_attr in h_comp["attrs"]:
+                if h_attr["norm_name"] in el_attrs and h_attr["norm_val"] == el_attrs[h_attr["norm_name"]]:
+                    return True, f"has_attribute_match: {h_attr['name']}={h_attr['val']}"
+                if h_attr["norm_val"] and (h_attr["norm_val"] in el_sel or h_attr["norm_val"] in el_text):
+                    return True, f"has_content_in_element: {h_attr['norm_val']}"
+
+    return False, "no_matching_criteria"
 
 
 # ---------------------------------------------------------------------------
@@ -281,6 +493,30 @@ def build_interaction_graph(
 
     # 3. Incorporate test cases, their executions, and transitions
     for tc in test_cases:
+        # Reconcile newly discovered pages from test case executions
+        for snap in getattr(tc, "discovered_pages", []) or []:
+            s_norm = canonical_state_url(snap.url, target_origin)
+            if s_norm and same_origin(s_norm, target_origin):
+                if s_norm not in nodes:
+                    nodes[s_norm] = InteractionNode(
+                        id=s_norm,
+                        url=s_norm,
+                        title=snap.title or s_norm,
+                        discovered=True,
+                        visited=True,
+                        interactive_elements=[],
+                        evidence_sources=[f"execution_discovery:{tc.id}"],
+                    )
+                else:
+                    nodes[s_norm].visited = True
+
+                seen_els = {extract_stable_element_id(el, s_norm) for el in nodes[s_norm].interactive_elements}
+                for el in getattr(snap, "interactive_elements", []) or []:
+                    el_key = extract_stable_element_id(el, s_norm)
+                    if el_key not in seen_els:
+                        seen_els.add(el_key)
+                        nodes[s_norm].interactive_elements.append(dict(el))
+
         tc_url = canonical_state_url(getattr(tc, "page_url", "") or target_origin, target_origin)
         if tc_url and tc_url not in nodes and same_origin(tc_url, target_origin):
             nodes[tc_url] = InteractionNode(
@@ -419,50 +655,76 @@ def calculate_coverage_metrics(
 
     total_observed_elements = len(all_observed_elements)
 
-    # Match exercised elements against executed test actions
+    # Match exercised elements against executed test actions strictly supported by execution evidence
     exercised_element_keys: set[str] = set()
     exercised_element_details: list[dict[str, str]] = []
+    unmatched_action_diagnostics: list[dict[str, str]] = []
     executed_tests = [tc for tc in test_cases if getattr(tc, "status", "") in {"passed", "failed"}]
 
     for tc in executed_tests:
-        for action in getattr(tc, "actions", []) or []:
-            sel = (getattr(action, "selector", "") or "").strip().lower()
-            val = (getattr(action, "value", "") or "").strip().lower()
+        step_results = getattr(tc, "step_results", []) or []
+        actions = getattr(tc, "actions", []) or []
+
+        # If granular step results exist, only process steps that actually executed
+        # (status in passed or failed). Planned actions beyond execution depth are excluded.
+        if step_results:
+            actions_to_process = []
+            for s_idx, act in enumerate(actions):
+                if s_idx < len(step_results):
+                    sr = step_results[s_idx]
+                    if getattr(sr, "status", "") in {"passed", "failed"}:
+                        actions_to_process.append(act)
+        else:
+            actions_to_process = list(actions)
+
+        for action in actions_to_process:
+            act_type = getattr(action, "action", "")
+            sel = (getattr(action, "selector", "") or "").strip()
+            val = (getattr(action, "value", "") or "").strip()
             if not sel and not val:
                 continue
 
+            target_sel = sel or val
+            comps = extract_selector_components(target_sel)
+            if not comps:
+                continue
+
+            matched_any = False
             for el_key, el in all_observed_elements.items():
                 if el_key in exercised_element_keys:
                     continue
 
-                el_sel = (el.get("selector") or "").strip().lower()
-                el_id = (el.get("id") or "").strip().lower().lstrip("#")
-                el_name = (el.get("name") or "").strip().lower()
-                el_aria = (el.get("aria_label") or "").strip().lower()
-                el_text = (el.get("text") or "").strip().lower()
+                for comp in comps:
+                    matched, reason = match_element_selector(comp, el)
+                    if matched:
+                        exercised_element_keys.add(el_key)
+                        exercised_element_details.append({
+                            "element_id": el_key,
+                            "test_id": tc.id,
+                            "action": act_type,
+                            "selector": target_sel,
+                            "matched_by": reason,
+                        })
+                        matched_any = True
+                        break
+                if matched_any:
+                    break
 
-                matched = False
-                if sel and (sel == el_sel or (el_id and el_id == sel.lstrip("#")) or (el_name and el_name in sel)):
-                    matched = True
-                elif el_aria and el_aria in sel:
-                    matched = True
-                elif el_text and len(el_text) > 4 and el_text == sel:
-                    matched = True
-
-                if matched:
-                    exercised_element_keys.add(el_key)
-                    exercised_element_details.append({
-                        "element_id": el_key,
-                        "test_id": tc.id,
-                        "action": action.action,
-                    })
+            if not matched_any and sel:
+                unmatched_action_diagnostics.append({
+                    "test_id": tc.id,
+                    "action": act_type,
+                    "selector": sel,
+                    "reason": "No observed element satisfied selector criteria",
+                })
 
     total_exercised_elements = len(exercised_element_keys)
-    element_cov_pct = (
-        round((total_exercised_elements / total_observed_elements) * 100, 1)
+    raw_element_cov = (
+        (total_exercised_elements / total_observed_elements) * 100
         if total_observed_elements > 0
         else 0.0
     )
+    element_cov_pct = round(max(0.0, min(100.0, raw_element_cov)), 1)
 
     # Mutually exclusive transition accounting
     total_discovered_transitions = len(edges)
@@ -603,21 +865,34 @@ def calculate_incremental_coverage(
                     if e_id not in cumulative_verified_transitions:
                         new_transitions.append(e_id)
 
-            # Check elements exercised by this test
-            for action in getattr(tc, "actions", []) or []:
-                sel = (getattr(action, "selector", "") or "").strip().lower()
-                if not sel:
+            # Check elements exercised by this test strictly supported by execution evidence
+            tc_step_results = getattr(tc, "step_results", []) or []
+            tc_actions = getattr(tc, "actions", []) or []
+            if tc_step_results:
+                tc_executed_actions = [
+                    tc_actions[idx] for idx in range(min(len(tc_actions), len(tc_step_results)))
+                    if getattr(tc_step_results[idx], "status", "") in {"passed", "failed"}
+                ]
+            else:
+                tc_executed_actions = list(tc_actions)
+
+            for action in tc_executed_actions:
+                sel = (getattr(action, "selector", "") or "").strip()
+                val = (getattr(action, "value", "") or "").strip()
+                target_sel = sel or val
+                if not target_sel:
+                    continue
+                comps = extract_selector_components(target_sel)
+                if not comps:
                     continue
                 for el_key, el in all_observed_elements.items():
                     if el_key in cumulative_exercised_elements or el_key in new_elements:
                         continue
-                    el_sel = (el.get("selector") or "").strip().lower()
-                    el_id = (el.get("id") or "").strip().lower().lstrip("#")
-                    el_name = (el.get("name") or "").strip().lower()
-                    el_aria = (el.get("aria_label") or "").strip().lower()
-
-                    if sel == el_sel or (el_id and el_id == sel.lstrip("#")) or (el_name and el_name in sel) or (el_aria and el_aria in sel):
-                        new_elements.append(el_key)
+                    for comp in comps:
+                        matched, _ = match_element_selector(comp, el)
+                        if matched:
+                            new_elements.append(el_key)
+                            break
 
             # Check new assertions
             for ar in getattr(tc, "assertion_results", []) or []:
