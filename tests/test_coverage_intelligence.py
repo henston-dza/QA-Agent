@@ -22,6 +22,7 @@ from qa_agent.core.models import (
     RunResult,
     TestCase,
 )
+from qa_agent.logic.state_intelligence import extract_node_url
 from qa_agent.logic.coverage import (
     analyze_coverage,
     analyze_coverage_gaps,
@@ -65,7 +66,7 @@ def test_duplicate_elements_and_transitions():
     assert len(node.interactive_elements) == 2
 
     # Verify duplicate transition edges are deduped
-    search_edges = [e for e in edges.values() if e.target == "http://localhost:3001/#/search"]
+    search_edges = [e for e in edges.values() if extract_node_url(e.target) == "http://localhost:3001/#/search"]
     assert len(search_edges) == 1
     assert search_edges[0].status == "untested"
 
@@ -118,10 +119,10 @@ def test_failed_and_blocked_transitions():
     nodes, edges = build_interaction_graph([], [tc_passed, tc_failed, tc_blocked], base_url="http://localhost:3001")
 
     # Verify edge statuses
-    passed_edge = next(e for e in edges.values() if e.target == "http://localhost:3001/#/search")
+    passed_edge = next(e for e in edges.values() if extract_node_url(e.target) == "http://localhost:3001/#/search")
     assert passed_edge.status == "verified"
 
-    blocked_edge = next(e for e in edges.values() if e.target == "http://localhost:3001/#/payment")
+    blocked_edge = next(e for e in edges.values() if extract_node_url(e.target) == "http://localhost:3001/#/payment")
     assert blocked_edge.status == "blocked"
 
     metrics = calculate_coverage_metrics(nodes, edges, [tc_passed, tc_failed, tc_blocked])

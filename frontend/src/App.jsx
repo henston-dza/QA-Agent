@@ -1,103 +1,56 @@
-import { BrowserRouter, Routes, Route, NavLink } from 'react-router-dom'
-import { useEffect, useState } from 'react'
-import Dashboard from './components/Dashboard'
-import RunDetail from './components/RunDetail'
-import Schedule from './components/Schedule'
-
-const IconDashboard = () => (
-  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-    <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
-    <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
-    <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
-    <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
-  </svg>
-)
-
-const IconActivity = () => (
-  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-    <polyline points="14 2 14 8 20 8"></polyline>
-    <line x1="16" y1="13" x2="8" y2="13"></line>
-    <line x1="16" y1="17" x2="8" y2="17"></line>
-    <polyline points="10 9 9 9 8 9"></polyline>
-  </svg>
-)
-
-const IconSchedule = () => (
-  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-    <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
-    <line x1="16" y1="2" x2="16" y2="6"></line>
-    <line x1="8" y1="2" x2="8" y2="6"></line>
-    <line x1="3" y1="10" x2="21" y2="10"></line>
-    <rect x="8" y="14" width="3" height="3" rx="0.5"></rect>
-  </svg>
-)
-
-
-
-function Sidebar() {
-  const [isDark, setIsDark] = useState(() => {
-    return localStorage.getItem('theme') !== 'light'
-  })
-
-  useEffect(() => {
-    document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light')
-    localStorage.setItem('theme', isDark ? 'dark' : 'light')
-  }, [isDark])
-
-  return (
-    <aside className="sidebar">
-      <div className="sidebar-logo">
-        <div className="logo-icon"></div>
-        <span>Nexora QA</span>
-      </div>
-
-      <nav className="sidebar-nav">
-        <NavLink to="/" className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`} end>
-          <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: '24px' }}><IconDashboard /></span> Dashboard
-        </NavLink>
-        <NavLink to="/activity" className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`}>
-          <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: '24px' }}><IconActivity /></span> Activity
-        </NavLink>
-        <NavLink to="/schedule" className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`}>
-          <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: '24px' }}><IconSchedule /></span> Schedule
-        </NavLink>
-
-      </nav>
-
-      <div className="sidebar-footer">
-        <div className="theme-toggle-container">
-          <span>Light</span>
-          <label className="toggle-switch">
-            <input 
-              type="checkbox" 
-              checked={isDark} 
-              onChange={() => setIsDark(!isDark)} 
-            />
-            <span className="toggle-slider"></span>
-          </label>
-          <span style={{ fontWeight: isDark ? 600 : 400 }}>Dark</span>
-        </div>
-      </div>
-    </aside>
-  )
-}
+import { BrowserRouter, Route, Routes } from 'react-router'
+import { ActiveRunsProvider } from './layout/ActiveRuns'
+import AppShell from './layout/AppShell'
+import AccessGate from './layout/LockScreen'
+import { PageProvider } from './layout/PageContext'
+import { ThemeProvider } from './lib/theme'
+import Adaptive from './pages/Adaptive'
+import Bugs from './pages/Bugs'
+import Discovery from './pages/Discovery'
+import NewTest from './pages/NewTest'
+import NotFound from './pages/NotFound'
+import Overview from './pages/Overview'
+import Reports from './pages/Reports'
+import RunDetail from './pages/RunDetail'
+import Scenarios from './pages/Scenarios'
+import Schedules from './pages/Schedules'
+import Settings from './pages/Settings'
+import TestRuns from './pages/TestRuns'
+import { ConfirmProvider, ToastProvider } from './ui'
 
 export default function App() {
   return (
-    <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
-      <div className="shell">
-        <Sidebar />
-        <main className="main">
-          <Routes>
-            <Route path="/" element={<Dashboard />} />
-            <Route path="/activity" element={<Dashboard showOnlyTable={true} />} />
-            <Route path="/runs/:runId" element={<RunDetail />} />
-            <Route path="/schedule" element={<Schedule />} />
-
-          </Routes>
-        </main>
-      </div>
+    <BrowserRouter>
+      <ThemeProvider>
+        <ToastProvider>
+          <ConfirmProvider>
+            <AccessGate>
+              <ActiveRunsProvider>
+                <PageProvider>
+                  <AppShell>
+                    <Routes>
+                      <Route path="/" element={<Overview />} />
+                      <Route path="/new" element={<NewTest />} />
+                      <Route path="/runs" element={<TestRuns />} />
+                      <Route path="/runs/:runId" element={<RunDetail />} />
+                      <Route path="/schedule" element={<Schedules />} />
+                      <Route path="/discovery" element={<Discovery />} />
+                      <Route path="/scenarios" element={<Scenarios />} />
+                      <Route path="/adaptive" element={<Adaptive />} />
+                      <Route path="/bugs" element={<Bugs />} />
+                      <Route path="/reports" element={<Reports />} />
+                      <Route path="/settings" element={<Settings />} />
+                      {/* The address of the list of runs before HINSHO; bookmarks keep working. */}
+                      <Route path="/activity" element={<TestRuns />} />
+                      <Route path="*" element={<NotFound />} />
+                    </Routes>
+                  </AppShell>
+                </PageProvider>
+              </ActiveRunsProvider>
+            </AccessGate>
+          </ConfirmProvider>
+        </ToastProvider>
+      </ThemeProvider>
     </BrowserRouter>
   )
 }

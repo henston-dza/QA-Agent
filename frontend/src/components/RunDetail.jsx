@@ -1,24 +1,17 @@
 import { useEffect, useState } from 'react'
-import { useParams, useNavigate, useLocation } from 'react-router-dom'
+import { useParams, useNavigate, useLocation } from 'react-router'
 import FindingsTable from './FindingsTable'
 import ChatInterface from './ChatInterface'
 import AccessibilityScore from './AccessibilityScore'
 import FlowGraph from './FlowGraph'
 import FunctionalTestsView from './FunctionalTestsView'
 import CoverageView from './CoverageView'
+import WorkflowOrchestrationView from './WorkflowOrchestrationView'
+import RunProgress from './RunProgress'
+import { DefectList, RecoveryList, ScenarioList, SiteMap, SiteOverview } from './SiteTestViews'
+import { artifactUrl } from '../artifacts'
 
-function artifactUrl(path, runId) {
-  if (!path) return ''
-  const normalized = String(path).replace(/\\/g, '/')
-  const index = normalized.indexOf('artifacts/')
-  if (index >= 0) return `/api/${normalized.slice(index)}`
-  if (normalized.startsWith('/')) return normalized
-  if (normalized.includes('/evidence/')) {
-    const evidenceSuffix = normalized.split('/evidence/')[1] ? `evidence/${normalized.split('/evidence/')[1]}` : 'evidence'
-    return `/api/artifacts/${runId}/${evidenceSuffix}`
-  }
-  return normalized
-}
+const TAB_IDS = ['overview', 'site', 'scenarios', 'defects', 'findings', 'tests', 'coverage', 'visual', 'flow', 'accessibility', 'chat', 'orchestration']
 
 export default function RunDetail() {
   const { runId } = useParams()
@@ -26,25 +19,53 @@ export default function RunDetail() {
   const location = useLocation()
   const [run, setRun] = useState(null)
   const [loading, setLoading] = useState(true)
-  const [activeTab, setActiveTab] = useState(() => {
+  const [progress, setProgress] = useState(null)
+  const [chosenTab, setActiveTab] = useState(() => {
     const tab = new URLSearchParams(location.search).get('tab')
-    return ['findings', 'tests', 'coverage', 'visual', 'flow', 'accessibility', 'chat'].includes(tab) ? tab : 'findings'
+    return TAB_IDS.includes(tab) ? tab : ''
   })
 
+  const loadResult = () => fetch(`/api/runs/${runId}`)
+    .then(r => { if (!r.ok) throw new Error('not found'); return r.json() })
+    .then(data => { setRun(data); setProgress(null) })
+    .catch(() => {})
+    .finally(() => setLoading(false))
+
   useEffect(() => {
-    fetch(`/api/runs/${runId}`)
-      .then(r => { if (!r.ok) throw new Error('not found'); return r.json() })
-      .then(data => { setRun(data); setLoading(false) })
-      .catch(() => { setLoading(false) })
+    setRun(null)
+    setProgress(null)
+    setLoading(true)
+    fetch(`/api/runs/${runId}/progress`)
+      .then(r => (r.ok ? r.json() : null))
+      .catch(() => null)
+      .then(current => {
+        if (current && !current.finished) {
+          setProgress(current)
+          setLoading(false)
+        } else {
+          loadResult()
+        }
+      })
   }, [runId])
 
   useEffect(() => {
     const tab = new URLSearchParams(location.search).get('tab')
-    if (['findings', 'tests', 'coverage', 'visual', 'flow', 'accessibility', 'chat'].includes(tab)) {
+    if (TAB_IDS.includes(tab)) {
       setActiveTab(tab)
     }
   }, [location.search])
 
+  if (progress) return (
+    <div>
+      <button type="button" className="btn btn-ghost" style={{ marginBottom: '.75rem' }} onClick={() => navigate('/')}>← All Runs</button>
+      <RunProgress runId={runId} initial={progress} onFinished={final => {
+        setLoading(true)
+        setProgress(null)
+        loadResult()
+        if (final.status === 'cancelled') setActiveTab('')
+      }} />
+    </div>
+  )
   if (loading) return <div className="loading">Loading run {runId}…</div>
   if (!run) return (
     <div className="empty-state">
@@ -74,13 +95,28 @@ export default function RunDetail() {
   const passedTests = testCases.filter(t => t.status === 'passed').length
   const failedTests = testCases.filter(t => t.status === 'failed').length
 
-  const TABS = [
+  // Autonomous runs of this version carry a detailed site test; older runs show the original tabs.
+  const siteTest = run.adaptive_telemetry?.site_test
+  const activeTab = chosenTab || (siteTest ? 'overview' : 'findings')
+
+  const TABS = siteTest ? [
+    { id: 'overview', label: 'Overview' },
+    { id: 'site', label: `Pages & Capabilities (${siteTest.site.pages.length})` },
+    { id: 'scenarios', label: `Scenarios (${siteTest.scenarios.length})` },
+    { id: 'defects', label: `Defects (${siteTest.defects.length})` },
+    { id: 'orchestration', label: `Recovery (${siteTest.recovery.attempts.length})` },
+    { id: 'visual', label: `Screenshots (${pages.filter(p => p.screenshot).length})` },
+    { id: 'flow', label: 'Flow Graph' },
+    { id: 'accessibility', label: 'Accessibility' },
+    { id: 'chat', label: 'Chat' },
+  ] : [
     { id: 'findings', label: `🔍 Findings (${findings.length})` },
     { id: 'tests', label: `🧪 Test Cases (${testCases.length})` },
     { id: 'coverage', label: '📊 Coverage Intelligence' },
     { id: 'visual', label: `🖼 Visual (${pages.filter(p => p.screenshot || p.dark_screenshot).length})` },
     { id: 'flow', label: '🗺 Flow Graph' },
     { id: 'accessibility', label: '♿ Accessibility' },
+    { id: 'orchestration', label: '🔄 Adaptive Recovery' },
     { id: 'chat', label: '💬 AI Chat' },
   ]
 
@@ -112,7 +148,7 @@ export default function RunDetail() {
       </div>
 
       {/* Stat cards */}
-      <div className="stat-grid">
+      <div className="stat-grid" style={{ marginBottom: '1rem' }}>
         <div className="stat-card"><div className="value">{pages.length}</div><div className="label">Pages Explored</div></div>
         <div className="stat-card">
           <div className="value" style={{ color: failedTests > 0 ? 'var(--danger)' : 'var(--success)' }}>
@@ -133,6 +169,12 @@ export default function RunDetail() {
         <div className="stat-card"><div className="value">{(metrics.run_duration_s || 0).toFixed(1)}s</div><div className="label">Run Duration</div></div>
       </div>
 
+      {(run.notes || []).length > 0 && (
+        <ul className="notice" style={{ listStyle: 'none', marginBottom: '1rem' }}>
+          {run.notes.map((note, i) => <li key={i}>{note}</li>)}
+        </ul>
+      )}
+
       {/* Tabs */}
       <div className="tabs">
         {TABS.map(t => (
@@ -143,6 +185,12 @@ export default function RunDetail() {
       </div>
 
       {/* Tab content */}
+      {siteTest && activeTab === 'overview' && <SiteOverview data={siteTest} coverage={run.coverage} />}
+      {siteTest && activeTab === 'site' && <SiteMap data={siteTest} runId={runId} />}
+      {siteTest && activeTab === 'scenarios' && <ScenarioList data={siteTest} runId={runId} />}
+      {siteTest && activeTab === 'defects' && <DefectList data={siteTest} runId={runId} />}
+      {siteTest && activeTab === 'orchestration' && <RecoveryList data={siteTest} />}
+
       {activeTab === 'findings' && <FindingsTable findings={findings} />}
 
       {activeTab === 'tests' && (
@@ -230,6 +278,10 @@ export default function RunDetail() {
 
       {activeTab === 'coverage' && (
         <CoverageView coverage={run.coverage} runId={runId} />
+      )}
+
+      {!siteTest && activeTab === 'orchestration' && (
+        <WorkflowOrchestrationView runId={runId} executionId={run.execution_id} workflowMode={run.workflow_mode} />
       )}
 
       {activeTab === 'chat' && <ChatInterface runId={runId} />}

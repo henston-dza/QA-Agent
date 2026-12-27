@@ -4,16 +4,16 @@ services:
     env: docker
     plan: free
     region: ohio # Change based on your preference (e.g. oregon, frankfurt, singapore)
-    healthCheckPath: /api/runs
+    healthCheckPath: /health # answers without the access key and says nothing about the runs
     envVars:
       - key: PORT
         value: 8080
       - key: QA_CORS_ORIGINS
-        value: "*"
+        value: "" # the dashboard comes from the same server; list other websites here that may use the API
       - key: QA_OUTPUT_DIR
         value: /app/artifacts
       - key: QA_API_KEY
-        value: "" # Set this in the dashboard to secure your API
+        generateValue: true # everyone can reach this server: look the key up in the Render dashboard and enter it under "Settings"
     # disk:
     #   name: qa-agent-data
     #   mountPath: /app/artifacts

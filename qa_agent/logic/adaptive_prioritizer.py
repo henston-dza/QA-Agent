@@ -32,12 +32,18 @@ from qa_agent.core.models import (
     TestExecutionAttempt,
     compute_test_signature,
 )
+from qa_agent.logic.coverage import (
+    extract_selector_components,
+    extract_stable_element_id,
+    match_element_selector,
+)
 from qa_agent.logic.functional_planner import (
     ALLOWED_ACTIONS,
     DANGER_PATTERNS,
     is_dangerous_consequential_action,
 )
 from qa_agent.logic.safety import is_workflow_mutation_authorized, same_origin
+from qa_agent.logic.state_intelligence import canonical_state_url
 
 
 # ---------------------------------------------------------------------------
@@ -79,6 +85,12 @@ class PrioritizationConfig:
     weight_coverage_gain: float = 0.30
     weight_cost_penalty: float = 0.10
 
+    # Coverage gain sub-weights
+    weight_cov_gap: float = 0.35
+    weight_cov_element: float = 0.35
+    weight_cov_transition: float = 0.20
+    weight_cov_page: float = 0.10
+
     # Journey risk weightings
     high_risk_categories: tuple[str, ...] = (
         "authentication", "auth", "checkout", "cart", "admin", "payment", "security", "authorization"
@@ -110,6 +122,20 @@ class PrioritizationConfig:
         self.weight_uncertainty = round(u / pos_sum, 4)
         self.weight_coverage_gain = round(c / pos_sum, 4)
         self.weight_cost_penalty = p
+
+        # Normalize coverage gain sub-weights
+        cg = _safe_weight(self.weight_cov_gap, 0.35)
+        ce = _safe_weight(self.weight_cov_element, 0.35)
+        ct = _safe_weight(self.weight_cov_transition, 0.20)
+        cp = _safe_weight(self.weight_cov_page, 0.10)
+        sub_sum = cg + ce + ct + cp
+        if sub_sum <= 0.0:
+            cg, ce, ct, cp = 0.35, 0.35, 0.20, 0.10
+            sub_sum = 1.0
+        self.weight_cov_gap = round(cg / sub_sum, 4)
+        self.weight_cov_element = round(ce / sub_sum, 4)
+        self.weight_cov_transition = round(ct / sub_sum, 4)
+        self.weight_cov_page = round(cp / sub_sum, 4)
 
         # Sanitize cost thresholds
         low = _safe_weight(self.cost_threshold_low_ms, 1000.0)
@@ -417,47 +443,162 @@ def compute_expected_coverage_gain(
     nodes: dict[str, InteractionNode] | None = None,
     edges: dict[str, InteractionEdge] | None = None,
     gaps: list[CoverageGap] | None = None,
+    exercised_elements: set[str] | None = None,
+    config: PrioritizationConfig | None = None,
 ) -> float:
-    """Calculate normalized expected coverage gain in [0.0, 1.0]."""
-    gain = 0.10
+    """Calculate normalized expected coverage gain in [0.0, 1.0].
 
-    # 1. Addresses a recognized coverage gap
-    if gaps:
-        tc_url = getattr(test_case, "page_url", "")
-        tc_desc = getattr(test_case, "description", "").lower()
-        tc_source = getattr(test_case, "source_observation", "")
-
-        for g in gaps:
-            if g.id in tc_source or (tc_url and g.target in tc_url) or g.id.lower() in tc_desc:
-                g_prio = (getattr(g, "priority", "") or "").lower()
-                g_score = float(getattr(g, "score", 0.5) or 0.5)
-                if g_prio == "high" or g_score >= 0.8:
-                    gap_bonus = 0.40
-                elif g_prio == "medium" or g_score >= 0.4:
-                    gap_bonus = 0.30
-                else:
-                    gap_bonus = 0.20
-                gain += gap_bonus
+    Deterministically scores:
+    1. Coverage gaps addressed (high, medium, low).
+    2. Expected new interactive elements (unexercised elements matching test actions).
+    3. Expected new transitions (unverified edges triggered by test actions).
+    4. Unvisited page/route reach.
+    """
+    conf = config or PrioritizationConfig()
+    exercised = exercised_elements or set()
+    actions = getattr(test_case, "actions", []) or []
+    tc_url = getattr(test_case, "page_url", "")
+    if not tc_url:
+        for a in actions:
+            if getattr(a, "action", "") == "navigate":
+                tc_url = getattr(a, "selector", "") or getattr(a, "value", "")
                 break
 
-    # 2. Targets unverified transitions
-    if edges:
-        for action in getattr(test_case, "actions", []) or []:
-            act_type = getattr(action, "action", "")
-            sel = getattr(action, "selector", "")
-            for edge in edges.values():
-                if edge.status != "verified" and (edge.trigger_action == act_type or edge.trigger_element in sel):
-                    gain += 0.30
-                    break
+    # 1. Addresses a recognized coverage gap
+    gap_score = 0.0
+    if gaps:
+        tc_desc = getattr(test_case, "description", "").lower()
+        tc_source = getattr(test_case, "source_observation", "")
+        tc_title = getattr(test_case, "title", "").lower()
 
-    # 3. Targets an unvisited node
-    if nodes:
-        tc_url = getattr(test_case, "page_url", "")
+        for g in gaps:
+            g_target = (getattr(g, "target", "") or "").strip()
+            g_id = (getattr(g, "id", "") or "").strip()
+            matched_gap = False
+            if g_id and (g_id in tc_source or g_id.lower() in tc_desc):
+                matched_gap = True
+            elif g_target and (
+                (tc_url and g_target in tc_url)
+                or (tc_title and g_target.lower() in tc_title)
+            ):
+                matched_gap = True
+
+            if matched_gap:
+                g_prio = (getattr(g, "priority", "") or "").lower().strip()
+                if g_prio == "high":
+                    this_gap_val = 1.0
+                elif g_prio == "medium":
+                    this_gap_val = 0.70
+                elif g_prio == "low":
+                    this_gap_val = 0.40
+                else:
+                    # Fallback to numeric score if priority label is absent/unknown
+                    try:
+                        raw_score = float(getattr(g, "score", 0.0) or 0.0)
+                    except (ValueError, TypeError):
+                        raw_score = 0.0
+                    norm_score = raw_score / 100.0 if raw_score > 1.0 else max(0.0, raw_score)
+                    if norm_score >= 0.70:
+                        this_gap_val = 1.0
+                    elif norm_score >= 0.40:
+                        this_gap_val = 0.70
+                    else:
+                        this_gap_val = 0.40
+                gap_score = max(gap_score, this_gap_val)
+
+    # 2. Targets unexercised interactive elements
+    element_score = 0.0
+    if nodes and actions:
+        target_nodes: list[InteractionNode] = []
         if tc_url:
-            node = nodes.get(tc_url)
-            if node and not getattr(node, "visited", False):
-                gain += 0.25
+            norm_tc_url = canonical_state_url(tc_url)
+            matching = [
+                n for n in nodes.values()
+                if canonical_state_url(n.url) == norm_tc_url
+                or canonical_state_url(getattr(n, "id", "")) == norm_tc_url
+            ]
+            if matching:
+                target_nodes.extend(matching)
+            elif tc_url in nodes:
+                target_nodes.append(nodes[tc_url])
+            else:
+                target_nodes = list(nodes.values())
+        else:
+            target_nodes = list(nodes.values())
 
+        matched_unexercised_keys: set[str] = set()
+        matched_exercised_keys: set[str] = set()
+
+        for action in actions:
+            act_type = getattr(action, "action", "")
+            if act_type in ("navigate", "wait_for"):
+                continue
+            sel = (getattr(action, "selector", "") or "").strip()
+            val = (getattr(action, "value", "") or "").strip()
+            target_sel = sel or val
+            if not target_sel:
+                continue
+            comps = extract_selector_components(target_sel)
+            if not comps:
+                continue
+
+            for node in target_nodes:
+                for el in node.interactive_elements:
+                    el_key = extract_stable_element_id(el, node.url)
+                    for comp in comps:
+                        matched, _ = match_element_selector(comp, el)
+                        if matched:
+                            if el_key not in exercised:
+                                matched_unexercised_keys.add(el_key)
+                            else:
+                                matched_exercised_keys.add(el_key)
+                            break
+
+        unexercised_matches = len(matched_unexercised_keys)
+        already_exercised_matches = len(matched_exercised_keys)
+
+        if unexercised_matches > 0:
+            element_score = min(1.0, 0.50 + 0.25 * min(2, unexercised_matches - 1))
+        elif already_exercised_matches > 0:
+            element_score = 0.0
+
+    # 3. Targets unverified transitions
+    transition_score = 0.0
+    if edges and actions:
+        matched_unverified_edges: set[str] = set()
+        for action in actions:
+            act_type = (getattr(action, "action", "") or "").lower().strip()
+            if not act_type or act_type in ("wait_for", "assert", "assert_text", "assert_element", "assert_visible", "screenshot"):
+                continue
+            sel = (getattr(action, "selector", "") or getattr(action, "value", "") or "").strip()
+            if not sel:
+                continue
+            for edge_id, edge in edges.items():
+                if edge.status != "verified" and edge.trigger_action:
+                    if edge.trigger_action.lower().strip() == act_type:
+                        trig_el = (edge.trigger_element or "").strip()
+                        if trig_el and (trig_el in sel or sel in trig_el):
+                            matched_unverified_edges.add(edge_id)
+        unverified_trans_matches = len(matched_unverified_edges)
+        if unverified_trans_matches > 0:
+            transition_score = min(1.0, 0.60 + 0.20 * min(2, unverified_trans_matches - 1))
+
+    # 4. Targets an unvisited node
+    page_score = 0.0
+    if nodes and tc_url:
+        node = nodes.get(tc_url)
+        if node and not getattr(node, "visited", False):
+            page_score = 1.0
+
+    # Combine signals using normalized sub-weights
+    weighted_gain = (
+        conf.weight_cov_gap * gap_score
+        + conf.weight_cov_element * element_score
+        + conf.weight_cov_transition * transition_score
+        + conf.weight_cov_page * page_score
+    )
+
+    gain = 0.05 + 0.95 * weighted_gain
     return _clamp_01(gain)
 
 
@@ -519,6 +660,7 @@ class AdaptivePrioritizer:
         gaps: list[CoverageGap] | None = None,
         history: list[TestExecutionAttempt] | None = None,
         route_errors: dict[str, int] | None = None,
+        exercised_elements: set[str] | None = None,
         run_id: str | None = None,
         iteration: int = 1,
     ) -> PrioritizedCandidate:
@@ -537,7 +679,14 @@ class AdaptivePrioritizer:
         risk = compute_risk_score(test_case, self.config, route_errors, history)
         novelty = compute_novelty_score(test_case, nodes, edges, history)
         uncertainty = compute_uncertainty_score(test_case, history)
-        coverage_gain = compute_expected_coverage_gain(test_case, nodes, edges, gaps)
+        coverage_gain = compute_expected_coverage_gain(
+            test_case,
+            nodes=nodes,
+            edges=edges,
+            gaps=gaps,
+            exercised_elements=exercised_elements,
+            config=self.config,
+        )
         cost_penalty = compute_execution_cost_penalty(test_case, history, self.config)
 
         # 3. Calculate bounded total score
@@ -611,6 +760,7 @@ class AdaptivePrioritizer:
         gaps: list[CoverageGap] | None = None,
         history: dict[str, list[TestExecutionAttempt]] | None = None,
         route_errors: dict[str, int] | None = None,
+        exercised_elements: set[str] | None = None,
         run_id: str | None = None,
         iteration: int = 1,
         persist: bool = False,
@@ -647,6 +797,7 @@ class AdaptivePrioritizer:
                 gaps=gaps,
                 history=tc_history,
                 route_errors=route_errors,
+                exercised_elements=exercised_elements,
                 run_id=run_id,
                 iteration=iteration,
             )
@@ -692,6 +843,7 @@ def prioritize_test_cases(
     gaps: list[CoverageGap] | None = None,
     history: dict[str, list[TestExecutionAttempt]] | None = None,
     route_errors: dict[str, int] | None = None,
+    exercised_elements: set[str] | None = None,
     config: PrioritizationConfig | None = None,
     allow_mutations: bool = False,
     credentials: Any | None = None,
@@ -716,6 +868,7 @@ def prioritize_test_cases(
         gaps=gaps,
         history=history,
         route_errors=route_errors,
+        exercised_elements=exercised_elements,
         run_id=run_id,
         iteration=iteration,
         persist=persist,

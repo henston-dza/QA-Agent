@@ -238,6 +238,21 @@ Other minor requirements in the problem statement are present in the codebase (n
 - Functional CRUD verification: Requires run-time `database_verifications` in `RunRequest` or a test database contract to perform deterministic database assertions.
 - Security: Active scanning integration such as OWASP ZAP remains optional and is not included; any future active scanning should remain behind explicit authorization.
 
+## Universal website adaptability (2026-12-23)
+
+| Requirement | Implementation | Tests |
+| :--- | :--- | :--- |
+| Website understanding | `page_probe.py`, `page_analyzer.py`, `page_classifier.py` | `test_site_understanding.py` |
+| Capability discovery | `site_explorer.py`, `element_semantics.py`, `site_capabilities.py` | `test_site_understanding.py`, `test_unfamiliar_sites.py` |
+| Scenario generation and workflow synthesis | `scenario_generator.py`, `scenario_workflow.py`, `workflow_consistency.py`, `form_data.py` | `test_scenario_generation.py` |
+| Adaptive execution and application state | `recovery_analysis.py`, `live_recovery.py`, `application_state.py`, `element_resolver.py`, `interactivity.py` | `test_site_recovery.py`, `test_unfamiliar_sites.py` |
+| Defect detection | `defect_classifier.py` | `test_defect_classification.py`, `test_autonomous_site_test.py` |
+| Reports and evidence | `site_results.py`, `site_report.py`, `reporting.py` | `test_autonomous_site_test.py`, `test_report_evidence.py` |
+| Security | `network_guard.py`, `element_semantics.py` | `test_network_guard.py`, `test_unfamiliar_sites.py` |
+| Background runs and dashboard | `background_runs.py`, `run_control.py`, `RunProgress.jsx`, `SiteTestViews.jsx` | `test_background_runs_api.py` |
+
+Results, status levels and limitations: [UNIVERSAL_WEBSITE_ADAPTABILITY_IMPLEMENTATION_REPORT.md](UNIVERSAL_WEBSITE_ADAPTABILITY_IMPLEMENTATION_REPORT.md).
+
 ---
 
-End of traceability matrix. The verification results above reflect the final Phase 1 implementation and regression state as of 2026-09-24.
+End of traceability matrix. The verified results dated 2026-09-24 reflect the final Phase 1 implementation and regression state as of 2026-09-24.

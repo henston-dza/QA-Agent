@@ -1,9 +1,47 @@
+# Version control & local secrets
 .git
+.gitignore
 .env
+.env.*
+!.env.example
+!.env.docker.example
+
+# Python local virtual environments, caches & dev artifacts
+.venv
+venv
+env
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.mypy_cache
+*.egg-info
 artifacts
-qa_agent_runs.sqlite
-frontend/dist
+baseline
+scratch
+docs
+tests
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
+
+# Frontend dev artifacts (rebuilt cleanly in Docker Stage 1)
 frontend/node_modules
-__pycache__
-*.pyc
-.pytest_cache
+frontend/dist
+
+# Workspace dev helpers, CI configs & local docs excluded from build context
+.pnpm-store
+scripts
+Jenkinsfile
+render.yaml
+.gitlab-ci.yml
+debug_login.py
+fix.py
+fix_db.py
+inspect_form.py
+test_browser.py
+request.json
+qa_agent/request.json
+Problem Statement*.docx
+PROBLEM_STATEMENT_TEXT.txt

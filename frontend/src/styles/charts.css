@@ -1,0 +1,293 @@
+/* Charts: quiet chrome, thin marks, the data is the only loud thing. */
+
+/* The button for the table stays beside the title, also in a narrow panel. */
+.chart-panel .panel-titles {
+  flex-basis: 140px;
+}
+
+.chart {
+  position: relative;
+  min-width: 0;
+  border-radius: var(--radius-sm);
+}
+
+.chart svg {
+  display: block;
+  overflow: visible;
+}
+
+.chart-panel[aria-busy] .chart,
+.chart-panel[aria-busy] .bar-list {
+  opacity: 0.55;
+  transition: opacity var(--normal);
+}
+
+.grid-line {
+  stroke: var(--line);
+}
+
+.base-line {
+  stroke: var(--line-strong);
+}
+
+.cross-line {
+  stroke: var(--field-line);
+}
+
+.tick {
+  fill: var(--ink-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ringed {
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+
+.column {
+  transition: opacity var(--fast);
+}
+
+.column.is-dimmed {
+  opacity: 0.45;
+}
+
+.readout {
+  position: absolute;
+  top: 6px;
+  z-index: 5;
+  min-width: 118px;
+  padding: 8px 11px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--overlay);
+  box-shadow: var(--shadow-2);
+  font-size: var(--text-xs);
+  pointer-events: none;
+}
+
+.readout-title {
+  margin-bottom: 4px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.readout-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.readout-row i {
+  width: 10px;
+  height: 3px;
+  border-radius: 2px;
+}
+
+.readout-row strong {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-strong);
+}
+
+.readout-row span {
+  color: var(--ink-2);
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px var(--space-5);
+  margin-bottom: var(--space-4);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  list-style: none;
+}
+
+.legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.legend i {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+}
+
+.legend strong {
+  color: var(--ink);
+  font-weight: var(--weight-strong);
+}
+
+/* The button for the table stands on the edge of the panel, like the text below it. */
+.chart-panel .panel-actions {
+  margin: -4px -7px -4px 0;
+}
+
+.chart-table {
+  max-height: 260px;
+  overflow: auto;
+  margin: 0 calc(-1 * var(--space-5)) calc(-1 * var(--space-5));
+}
+
+.chart-table th {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+}
+
+.chart-table td {
+  padding-block: 6px;
+}
+
+/* Horizontal bars */
+
+.bar-list {
+  container-type: inline-size;
+  display: grid;
+  gap: 2px;
+  margin: 0 -8px;
+  list-style: none;
+}
+
+.bar-list li > * {
+  display: grid;
+  grid-template-columns: minmax(122px, 0.9fr) minmax(60px, 1.6fr) auto;
+  align-items: center;
+  gap: 2px var(--space-3);
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+}
+
+/* Too narrow for three columns: the bar moves below its name. */
+@container (max-width: 270px) {
+  .bar-list li > * {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .bar-track {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+}
+
+.bar-list li > a:hover {
+  background: var(--surface-2);
+}
+
+.bar-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bar-track {
+  height: 8px;
+}
+
+.bar-track i {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: 0 4px 4px 0;
+  transition: width 400ms var(--ease);
+}
+
+.bar-value {
+  min-width: 30px;
+  font-weight: var(--weight-strong);
+  text-align: right;
+}
+
+.bar-note {
+  grid-column: 1 / -1;
+  color: var(--ink-3);
+  font-size: var(--text-xs);
+}
+
+/* Outcome of a run as one thin bar */
+
+.segments {
+  display: inline-flex;
+  gap: 2px;
+  width: 100%;
+  min-width: 64px;
+  height: 8px;
+}
+
+.segments i {
+  flex: 1 1 0;
+  min-width: 3px;
+}
+
+.segments i:first-child {
+  border-radius: 4px 0 0 4px;
+}
+
+.segments i:last-child {
+  border-radius: 0 4px 4px 0;
+}
+
+.segments i:only-child {
+  border-radius: 4px;
+}
+
+/* One pillar per scenario */
+
+.pillars {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.pillar {
+  display: block;
+  width: 7px;
+  height: 28px;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: transparent;
+  transition: background-color var(--normal), border-color var(--normal);
+}
+
+.pillars-lg .pillar {
+  width: 10px;
+  height: 40px;
+}
+
+.pillar.is-passed {
+  background: var(--pass);
+  border-color: var(--pass);
+}
+
+.pillar.is-failed {
+  background: var(--fail);
+  border-color: var(--fail);
+}
+
+.pillar.is-blocked {
+  background: var(--warn);
+  border-color: var(--warn);
+}
+
+.pillar.is-inconclusive {
+  background: var(--slate);
+  border-color: var(--slate);
+}
+
+.pillar.is-current {
+  border-color: var(--accent);
+  background: var(--accent-wash);
+  animation: pillar 1.4s ease-in-out infinite;
+}
+
+@keyframes pillar {
+  50% {
+    background: var(--accent);
+  }
+}

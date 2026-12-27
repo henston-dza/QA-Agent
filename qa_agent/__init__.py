@@ -1,4 +1,4 @@
-"""Autonomous AI Software Testing Agent."""
+"""HINSHO – Autonomous AI Software Testing Platform."""
 
 import importlib
 import sys

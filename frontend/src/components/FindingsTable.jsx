@@ -65,6 +65,7 @@ export default function FindingsTable({ findings = [] }) {
           className="search-input"
           type="search"
           placeholder="🔍 Search findings…"
+          aria-label="Search findings"
           value={query}
           onChange={e => setQuery(e.target.value)}
           id="findings-search"

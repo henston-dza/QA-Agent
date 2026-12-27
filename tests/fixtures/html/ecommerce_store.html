@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Acrobat Outfitters | High Altitude Mountaineering Gear</title>
+</head>
+<body>
+    <header class="store-header">
+        <div class="top-nav">
+            <span class="currency-selector">USD ($)</span>
+            <div class="user-auth-links">
+                <a href="/login" class="nav-login">Sign In / Register</a>
+            </div>
+        </div>
+        <div class="main-header">
+            <a href="/" class="store-logo">ACROBAT OUTFITTERS</a>
+            <div class="search-bar">
+                <form action="/search" method="get">
+                    <input type="search" name="q" placeholder="Search alpine tents, packs, carabiners..." />
+                    <button type="submit">Search</button>
+                </form>
+            </div>
+            <div class="shopping-cart-widget">
+                <a href="/cart" class="cart-link" aria-label="Shopping Cart">
+                    <span class="cart-icon">🛒</span>
+                    <span class="cart-label">Cart</span>
+                    <span class="cart-badge" id="cart-item-count">2</span>
+                </a>
+            </div>
+        </div>
+        <nav class="categories-nav">
+            <a href="/category/expedition-tents">Tents & Shelters</a>
+            <a href="/category/technical-packs">Backpacks</a>
+            <a href="/category/climbing-hardware">Climbing Hardware</a>
+            <a href="/category/thermal-apparel">Apparel</a>
+        </nav>
+    </header>
+
+    <main class="store-catalog">
+        <section class="featured-products">
+            <h2>Featured Expedition Hardware</h2>
+            <div class="product-grid">
+                <article class="product-card" data-sku="EXP-TENT-4">
+                    <img src="/images/products/tent-alpinist-4.jpg" alt="Alpinist 4-Season Geodesic Expedition Tent" />
+                    <h3 class="product-title"><a href="/product/alpinist-4-season">Alpinist 4-Season Geodesic Tent</a></h3>
+                    <p class="product-price">$849.00</p>
+                    <div class="product-actions">
+                        <button type="button" class="btn add-to-cart-btn" data-product-id="101">Add to Cart</button>
+                    </div>
+                </article>
+
+                <article class="product-card" data-sku="PACK-ALPINE-75">
+                    <img src="/images/products/pack-glacier-75.jpg" alt="Glacier 75L Ultra Dyneema Pack" />
+                    <h3 class="product-title"><a href="/product/glacier-75l">Glacier 75L Dyneema Expedition Pack</a></h3>
+                    <p class="product-price">$420.00</p>
+                    <div class="product-actions">
+                        <button type="button" class="btn add-to-cart-btn" data-product-id="102">Add to Cart</button>
+                    </div>
+                </article>
+            </div>
+        </section>
+
+        <section class="mini-cart-drawer" id="cart-drawer">
+            <h3>Your Shopping Basket (2 Items)</h3>
+            <ul class="cart-items">
+                <li class="cart-item">
+                    <span>Titanium Crampons (Pro-Clip)</span>
+                    <span class="qty">Qty: 1</span>
+                    <span class="item-price">$195.00</span>
+                </li>
+                <li class="cart-item">
+                    <span>Thermal Base Layer Top (Merino 260)</span>
+                    <span class="qty">Qty: 1</span>
+                    <span class="item-price">$110.00</span>
+                </li>
+            </ul>
+            <div class="cart-subtotal">
+                <strong>Subtotal: $305.00</strong>
+            </div>
+            <div class="cart-cta">
+                <a href="/checkout" class="btn checkout-button" id="proceed-to-checkout">Proceed to Secure Checkout</a>
+            </div>
+        </section>
+    </main>
+
+    <footer>
+        <p>&copy; 2026 Acrobat Outfitters Inc. | Free Expedition Shipping Over $150</p>
+    </footer>
+</body>
+</html>
+

@@ -25,6 +25,7 @@ from typing import Any, Callable
 from urllib.parse import urljoin, urlparse
 from uuid import uuid4
 
+from qa_agent.browsering.sessions import start_browser
 from qa_agent.core.models import (
     AdaptiveExecutionConfig,
     AssertionResult,
@@ -57,8 +58,10 @@ from qa_agent.logic.coverage import (
     build_interaction_graph,
     calculate_coverage_metrics,
     canonical_state_url,
+    extract_selector_components,
     extract_stable_element_id,
     generate_risk_based_tests,
+    match_element_selector,
 )
 from qa_agent.logic.functional_planner import (
     ALLOWED_ACTIONS,
@@ -68,6 +71,7 @@ from qa_agent.logic.functional_planner import (
     validate_functional_test_case,
 )
 from qa_agent.logic.safety import is_workflow_mutation_authorized, same_origin
+from qa_agent.logic.state_intelligence import compute_state_fingerprint, resolve_login_controls, format_node_id, extract_node_url, InteractionNodeDict
 
 
 # ---------------------------------------------------------------------------
@@ -370,6 +374,7 @@ def resolve_candidate_setup(
     browser: Any = None,
     evidence_dir: Path | None = None,
     executor_fn: Callable[[TestCase, Any], None] | None = None,
+    pages: list[PageSnapshot] | None = None,
 ) -> tuple[bool, str, int]:
     """Resolve prerequisites for a candidate requiring setup.
 
@@ -385,11 +390,20 @@ def resolve_candidate_setup(
     if not (user and pwd):
         return False, "Prerequisite setup requires credentials, but none provided.", 0
 
+    # Resolve login controls dynamically from observed elements, respecting explicit custom overrides
+    login_elements: list[dict[str, Any]] = []
+    if pages:
+        for p in pages:
+            if "login" in getattr(p, "url", "").lower():
+                login_elements.extend(getattr(p, "interactive_elements", []) or [])
+
+    resolved_ctrls = resolve_login_controls(login_elements, creds)
+    u_sel = resolved_ctrls["username_selector"]
+    p_sel = resolved_ctrls["password_selector"]
+    s_sel = resolved_ctrls["submit_selector"]
+
     # Construct safe login setup actions
     base_url = request.url
-    u_sel = getattr(creds, "username_selector", "") or "input[name*='user' i], input[type='email'], input#email, input#username"
-    p_sel = getattr(creds, "password_selector", "") or "input[type='password'], input#password"
-    s_sel = getattr(creds, "submit_selector", "") or "button[type='submit'], button#loginButton, input[type='submit']"
     auth_sel = getattr(creds, "authenticated_selector", "") or ""
     auth_url = getattr(creds, "authenticated_url", "") or ""
     session_cookie = getattr(creds, "session_cookie_name", "") or ""
@@ -491,6 +505,9 @@ class AdaptiveExecutionEngine:
         self.db_url = db_url or request.db_url
         self.config = config or request.adaptive_config or AdaptiveExecutionConfig()
         self.test_executor = test_executor
+        self._sequence_counter: int = 0
+        # Asked before each iteration. A running test is never cut off.
+        self.should_stop: Callable[[], bool] = lambda: False
 
     def run(self, result: RunResult) -> dict[str, Any]:
         """Execute the bounded adaptive testing loop against the given RunResult."""
@@ -498,7 +515,12 @@ class AdaptiveExecutionEngine:
         base_url = self.request.url
 
         # 1. Build initial interaction graph
-        nodes, edges = build_interaction_graph(pages, result.test_cases, base_url=base_url)
+        nodes, edges = build_interaction_graph(
+            pages,
+            result.test_cases,
+            base_url=base_url,
+            execution_attempts=getattr(result, "execution_attempts", None),
+        )
 
         # 2. Calculate initial coverage metrics & gaps (freeze baseline_metrics immutably)
         baseline_metrics = calculate_coverage_metrics(nodes, edges, result.test_cases)
@@ -547,11 +569,39 @@ class AdaptiveExecutionEngine:
         completed_iterations = 0
         total_browser_actions = 0
         consecutive_failures = 0
+        consecutive_zero_gain = 0
         total_retries = 0
         start_time = time.perf_counter()
         termination_reason = "no_eligible_candidates"
         decisions_log: list[dict[str, Any]] = []
         iteration_traces: list[dict[str, Any]] = []
+
+        # Track exercised element keys across the entire run
+        exercised_element_keys: set[str] = {
+            d["element_id"] for d in current_metrics.get("exercised_element_details", []) if "element_id" in d
+        }
+        for sig, attempts in history_by_sig.items():
+            if any(a.status == "passed" for a in attempts) and sig in candidate_pool:
+                hist_tc = candidate_pool[sig]
+                tc_url = canonical_state_url(getattr(hist_tc, "page_url", "") or base_url, base_url)
+                tc_nodes = [
+                    n for n in nodes.values()
+                    if canonical_state_url(getattr(n, "url", ""), base_url) == tc_url
+                    or canonical_state_url(extract_node_url(getattr(n, "id", "")), base_url) == tc_url
+                ]
+                for act in getattr(hist_tc, "actions", []) or []:
+                    sel = (getattr(act, "selector", "") or getattr(act, "value", "") or "").strip()
+                    if sel and tc_nodes:
+                        comps = extract_selector_components(sel)
+                        for target_node in tc_nodes:
+                            for el in target_node.interactive_elements:
+                                for comp in comps:
+                                    matched, _ = match_element_selector(comp, el)
+                                    if matched:
+                                        exercised_element_keys.add(extract_stable_element_id(el, target_node.url))
+
+        self.interaction_nodes = nodes
+        self.interaction_edges = edges
 
         # Browser management if browser not externally supplied
         pw_instance = None
@@ -562,7 +612,7 @@ class AdaptiveExecutionEngine:
             try:
                 from playwright.sync_api import sync_playwright
                 pw_instance = sync_playwright().start()
-                local_browser = pw_instance.chromium.launch(headless=self.request.headless)
+                local_browser = start_browser(pw_instance.chromium, self.request.url, self.request.headless)
                 should_close_browser = True
             except Exception as exc:
                 local_browser = None
@@ -574,6 +624,9 @@ class AdaptiveExecutionEngine:
                 elapsed = time.perf_counter() - start_time
                 remaining_time = max(0.0, self.config.max_elapsed_seconds - elapsed)
 
+                if self.should_stop():
+                    termination_reason = "cancelled"
+                    break
                 # Check budget constraints before iteration
                 if completed_iterations >= self.config.max_iterations:
                     termination_reason = "iteration_budget_exhausted"
@@ -600,7 +653,7 @@ class AdaptiveExecutionEngine:
                     termination_reason = "coverage_target_reached"
                     break
 
-                # Prioritize available candidates
+                # Prioritize available candidates using coverage-gap and element signals
                 candidate_list = list(candidate_pool.values())
                 if not candidate_list:
                     termination_reason = "no_eligible_candidates"
@@ -617,6 +670,7 @@ class AdaptiveExecutionEngine:
                     gaps=gaps,
                     history=dict(history_by_sig),
                     route_errors=dict(route_errors),
+                    exercised_elements=exercised_element_keys,
                     config=PrioritizationConfig(),
                     credentials=self.request.credentials,
                     allow_mutations=self.request.allow_mutations,
@@ -664,6 +718,20 @@ class AdaptiveExecutionEngine:
                         _record_trace_entry("skipped", "attempt_limit_reached")
                         continue
 
+                    # 1b. Redundant test suppression: avoid repeating tests with zero expected marginal coverage
+                    # that have already executed successfully without defect or flakiness
+                    prior_attempts = attempts_per_signature[sig] + len(history_by_sig.get(sig, []))
+                    has_prior_pass = any(a.status == "passed" for a in history_by_sig.get(sig, []))
+                    all_prior_passed = has_prior_pass and all(a.status == "passed" for a in history_by_sig.get(sig, []))
+                    if (
+                        prior_attempts >= 1
+                        and all_prior_passed
+                        and score_obj.expected_coverage_gain <= 0.05
+                    ):
+                        candidate_pool.pop(sig, None)
+                        _record_trace_entry("skipped", "redundant_test_zero_marginal_coverage")
+                        continue
+
                     # 2. Blocked or rejected by prioritizer/safety
                     if candidate.is_blocked_or_rejected:
                         _record_trace_entry("blocked", getattr(candidate.test_case, "failure_reason", "") or "rejected_by_prioritizer")
@@ -700,6 +768,7 @@ class AdaptiveExecutionEngine:
                             browser=local_browser,
                             evidence_dir=self.evidence_dir,
                             executor_fn=self.test_executor,
+                            pages=pages,
                         )
                         total_browser_actions += setup_acts
                         rem_actions = max(0, self.config.max_browser_actions - total_browser_actions)
@@ -766,41 +835,91 @@ class AdaptiveExecutionEngine:
                 tc_to_run = selected_candidate.test_case
                 target_sig = selected_candidate.score.test_signature
 
+                # 6. Capture pre-execution coverage snapshot for delta measurement
+                pre_metrics = dict(current_metrics)
+                pre_exercised_keys = set(exercised_element_keys)
+                pre_verified_trans = {e_id for e_id, e in edges.items() if e.status == "verified"}
+                pre_visited_routes = set(current_metrics.get("visited_pages_list", []))
+                pre_observed_els = current_metrics.get("observed_interactive_elements", 0)
+
+                # Identify targeted gaps and elements for explainability
+                targeted_gaps: list[str] = []
+                tc_url_val = getattr(tc_to_run, "page_url", "")
+                tc_src_val = getattr(tc_to_run, "source_observation", "")
+                for g in gaps:
+                    if g.id in tc_src_val or (tc_url_val and g.target in tc_url_val) or (g.target and g.target in tc_url_val):
+                        targeted_gaps.append(g.id)
+                targeted_elements = [
+                    getattr(a, "selector", "") or getattr(a, "value", "")
+                    for a in getattr(tc_to_run, "actions", []) or []
+                    if getattr(a, "action", "") in ("click", "fill", "select", "check")
+                ]
+                targeted_transitions = [
+                    e.id for e in edges.values()
+                    if any(
+                        getattr(a, "action", "") == e.trigger_action and getattr(a, "selector", "") in e.trigger_element
+                        for a in getattr(tc_to_run, "actions", []) or []
+                    )
+                ]
+
                 # Execute test through Playwright executor
                 attempt_num = attempts_per_signature[target_sig] + 1
                 attempts_per_signature[target_sig] = attempt_num
                 if attempt_num > 1:
                     total_retries += 1
 
-                t_exec_start = time.perf_counter()
-                if self.test_executor is not None:
-                    self.test_executor(tc_to_run, local_browser)
-                elif local_browser is not None:
-                    from qa_agent.browsering.functional_executor import FunctionalExecutor
-                    cur_test_timeout = max(1, int(min(30.0, rem_exec_time)))
-                    executor = FunctionalExecutor(self.request, self.evidence_dir, test_timeout_seconds=cur_test_timeout)
-                    executor._execute_single_test(tc_to_run, local_browser)
-                else:
-                    # Truthful error: browser is unavailable and no test executor was provided
-                    err_msg = browser_launch_error or "Playwright browser is unavailable and no test executor was provided."
-                    tc_to_run.mark_error(err_msg)
-                    result.notes.append(f"Browser unavailable: {err_msg}")
-                    termination_reason = "browser_unavailable"
+                current_retry = attempt_num - 1
+                tc_to_run.retry_count = current_retry
+                tc_to_run.run_id = result.run_id
+                assigned_exec_id = f"exec_{tc_to_run.id}_r{current_retry}_{uuid4().hex[:6]}"
+                tc_to_run.execution_id = assigned_exec_id
 
-                    # Construct and preserve attempt record with error outcome
-                    attempt = TestExecutionAttempt.from_test_case(
-                        test_case=tc_to_run,
-                        run_id=result.run_id,
-                        application_name=self.request.application_name,
-                        iteration=current_iteration,
-                        attempt_number=attempt_num,
-                        test_signature=target_sig,
-                        completed_at=datetime.now(timezone.utc).isoformat(),
-                    )
-                    result.execution_attempts.append(attempt)
-                    history_by_sig[target_sig].append(attempt)
-                    executed_tests.append(tc_to_run)
-                    break
+                if attempt_num > 1:
+                    tc_to_run.step_results = []
+                    tc_to_run.assertion_results = []
+                    tc_to_run.transition_verifications = []
+                    tc_to_run.status = "pending"
+                    tc_to_run.actual = ""
+                    tc_to_run.failure_reason = ""
+
+                t_exec_start = time.perf_counter()
+                try:
+                    if self.test_executor is not None:
+                        self.test_executor(tc_to_run, local_browser)
+                    elif local_browser is not None:
+                        from qa_agent.browsering.functional_executor import FunctionalExecutor
+                        cur_test_timeout = max(1, int(min(30.0, rem_exec_time)))
+                        executor = FunctionalExecutor(
+                            self.request,
+                            self.evidence_dir,
+                            test_timeout_seconds=cur_test_timeout,
+                            sequence_counter=self._sequence_counter,
+                        )
+                        executor._execute_single_test(tc_to_run, local_browser, execution_id=assigned_exec_id)
+                        self._sequence_counter = executor._sequence_counter
+                    else:
+                        # Truthful error: browser is unavailable and no test executor was provided
+                        err_msg = browser_launch_error or "Playwright browser is unavailable and no test executor was provided."
+                        tc_to_run.mark_error(err_msg)
+                        result.notes.append(f"Browser unavailable: {err_msg}")
+                        termination_reason = "browser_unavailable"
+
+                        # Construct and preserve attempt record with error outcome
+                        attempt = TestExecutionAttempt.from_test_case(
+                            test_case=tc_to_run,
+                            run_id=result.run_id,
+                            application_name=self.request.application_name,
+                            iteration=current_iteration,
+                            attempt_number=attempt_num,
+                            test_signature=target_sig,
+                            completed_at=datetime.now(timezone.utc).isoformat(),
+                        )
+                        result.execution_attempts.append(attempt)
+                        history_by_sig[target_sig].append(attempt)
+                        executed_tests.append(tc_to_run)
+                        break
+                except Exception as exec_exc:
+                    tc_to_run.mark_error(f"Execution exception: {type(exec_exc).__name__}: {str(exec_exc)}")
 
                 actual_actions_executed = len(getattr(tc_to_run, "step_results", []) or []) or len(getattr(tc_to_run, "actions", []) or []) or 1
                 total_browser_actions += actual_actions_executed
@@ -816,10 +935,12 @@ class AdaptiveExecutionEngine:
                     completed_at=datetime.now(timezone.utc).isoformat(),
                 )
 
+                attempt_persisted_durably = True
                 if self.db_url:
                     try:
                         save_test_execution_attempt(attempt, db_url=self.db_url)
                     except Exception as exc:
+                        attempt_persisted_durably = False
                         sanitized_err = f"{type(exc).__name__}: {str(exc).split('://')[-1]}"
                         persistence_errors.append(sanitized_err)
                         result.notes.append(f"Attempt persistence error for {attempt.attempt_id}: {sanitized_err}")
@@ -846,27 +967,140 @@ class AdaptiveExecutionEngine:
                             pages.append(snap)
                         if snap_norm not in {canonical_state_url(p.url, base_url) for p in result.pages}:
                             result.pages.append(snap)
-                        if snap_norm not in nodes:
-                            nodes[snap_norm] = InteractionNode(
-                                id=snap_norm,
+
+                        snap_auth = getattr(snap, "auth_status", "") or "anonymous"
+                        snap_flags = getattr(snap, "context_flags", []) or []
+                        fp = compute_state_fingerprint(snap_norm, snap_auth, snap_flags, base_url=base_url)
+                        snap_node_id = format_node_id(snap_norm, snap_auth, fp, base_url=base_url)
+
+                        if snap_node_id not in nodes:
+                            nodes[snap_node_id] = InteractionNode(
+                                id=snap_node_id,
                                 url=snap_norm,
                                 title=snap.title or snap_norm,
                                 discovered=True,
                                 visited=True,
                                 interactive_elements=list(snap.interactive_elements),
                                 evidence_sources=[f"execution_discovery:{tc_to_run.id}"],
+                                auth_status=snap_auth,
+                                state_fingerprint=fp,
+                                context_flags=list(snap_flags),
                             )
-                        elif not nodes[snap_norm].interactive_elements and snap.interactive_elements:
-                            nodes[snap_norm].interactive_elements = list(snap.interactive_elements)
-                            nodes[snap_norm].visited = True
+                        else:
+                            curr_node = nodes.get(snap_node_id)
+                            if curr_node:
+                                curr_node.visited = True
+                                snap_node_id = curr_node.id
+                                if snap.interactive_elements:
+                                    existing_keys = {
+                                        extract_stable_element_id(el, snap_norm)
+                                        for el in curr_node.interactive_elements
+                                    }
+                                    for el in snap.interactive_elements:
+                                        el_key = extract_stable_element_id(el, snap_norm)
+                                        if el_key not in existing_keys:
+                                            existing_keys.add(el_key)
+                                            curr_node.interactive_elements.append(dict(el))
+
+                        # Discover outgoing edges and neighbor nodes from links on newly discovered page
+                        for link in (getattr(snap, "links", []) or []) + (getattr(snap, "nav_links", []) or []):
+                            target_norm = canonical_state_url(link, snap_norm)
+                            if not target_norm or not same_origin(target_norm, base_url):
+                                continue
+                            fp_target = compute_state_fingerprint(target_norm, "unknown", [], base_url=base_url)
+                            target_node_id = format_node_id(target_norm, "unknown", fp_target, base_url=base_url)
+
+                            if target_node_id not in nodes:
+                                nodes[target_node_id] = InteractionNode(
+                                    id=target_node_id,
+                                    url=target_norm,
+                                    title="",
+                                    discovered=True,
+                                    visited=False,
+                                    interactive_elements=[],
+                                    evidence_sources=[f"link_from:{snap_norm}"],
+                                    auth_status="unknown",
+                                    state_fingerprint=fp_target,
+                                )
+                            else:
+                                existing = nodes.get(target_node_id)
+                                if existing:
+                                    if f"link_from:{snap_norm}" not in existing.evidence_sources:
+                                        existing.evidence_sources.append(f"link_from:{snap_norm}")
+                                    target_node_id = existing.id
+
+                            edge_id = f"{snap_node_id}->{target_node_id}:navigate:link"
+                            if edge_id not in edges:
+                                edges[edge_id] = InteractionEdge(
+                                    id=edge_id,
+                                    source=snap_node_id,
+                                    target=target_node_id,
+                                    trigger_action="navigate",
+                                    trigger_element=f"a[href='{link}']",
+                                    trigger_label=link,
+                                    status="untested",
+                                    evidence=f"Discovered dynamically on {snap_norm}",
+                                    source_state=fp,
+                                    target_state=fp_target,
+                                )
 
                 # Update interaction graph & coverage state strictly from observed evidence
                 self._update_interaction_graph(nodes, edges, tc_to_run, base_url)
                 current_metrics = calculate_coverage_metrics(nodes, edges, executed_tests)
-                gaps = analyze_coverage_gaps(nodes, edges, executed_tests, pages)
+                post_gaps = analyze_coverage_gaps(nodes, edges, executed_tests, pages)
+
+                # Compute actual coverage gains strictly from execution evidence
+                post_exercised_keys = {
+                    d["element_id"] for d in current_metrics.get("exercised_element_details", []) if "element_id" in d
+                }
+                exercised_element_keys.update(post_exercised_keys)
+                newly_exercised_els = sorted(list(post_exercised_keys - pre_exercised_keys))
+                post_verified_trans = {e_id for e_id, e in edges.items() if e.status == "verified"}
+                newly_verified_trans = sorted(list(post_verified_trans - pre_verified_trans))
+                post_visited_routes = set(current_metrics.get("visited_pages_list", []))
+                newly_visited_routes = sorted(list(post_visited_routes - pre_visited_routes))
+                post_observed_els = current_metrics.get("observed_interactive_elements", 0)
+                newly_observed_els_count = max(0, post_observed_els - pre_observed_els)
+
+                has_coverage_gain = bool(
+                    newly_exercised_els or newly_verified_trans or newly_visited_routes or newly_observed_els_count > 0
+                )
+                useful_evidence = (
+                    has_coverage_gain
+                    or bool(getattr(tc_to_run, "step_results", []))
+                    or tc_to_run.status in ("passed", "failed")
+                )
+
+                if has_coverage_gain:
+                    consecutive_zero_gain = 0
+                else:
+                    consecutive_zero_gain += 1
+
+                # Check which targeted gaps were resolved
+                post_gap_ids = {g.id for g in post_gaps}
+                gaps_actually_covered = [g_id for g_id in targeted_gaps if g_id not in post_gap_ids]
+
+                # Summarize top deferred competing candidates for decision trace
+                deferred_summaries = []
+                for def_c in ranked:
+                    if def_c.test_case.id != tc_to_run.id and len(deferred_summaries) < 5:
+                        def_reason = "Lower priority score" if def_c.is_executable else def_c.rejection_reason or "Deferred by policy"
+                        deferred_summaries.append({
+                            "test_id": def_c.test_case.id,
+                            "total_score": round(def_c.score.total_score, 2),
+                            "readiness": def_c.readiness,
+                            "reason": def_reason,
+                        })
 
                 # Replanning & Candidate Pool Update
-                if tc_to_run.status == "passed":
+                if not attempt_persisted_durably:
+                    # Critical safety control: Do not schedule retries if previous attempt failed durable persistence.
+                    # A retry may proceed only after previous execution has been successfully preserved through a reliable durable mechanism.
+                    candidate_pool.pop(target_sig, None)
+                    result.notes.append(
+                        f"Blocked retry for '{target_sig}': previous execution attempt failed durable persistence."
+                    )
+                elif tc_to_run.status == "passed":
                     # Successfully verified; remove from candidate pool
                     candidate_pool.pop(target_sig, None)
                 elif outcome_kind == "transient_infrastructure" and self.config.retry_transient_failures:
@@ -877,16 +1111,23 @@ class AdaptiveExecutionEngine:
                     # Reproducible failure or blocked; remove from active pool
                     candidate_pool.pop(target_sig, None)
 
-                # Generate follow-up candidates if new gaps or paths emerged
-                new_followup_tests = generate_risk_based_tests(
-                    gaps, self.request, pages, executed_tests
+                # Generate follow-up candidates targeting newly discovered routes and unexercised elements
+                new_followup_tests = self._generate_followup_candidates(
+                    nodes=nodes,
+                    edges=edges,
+                    gaps=post_gaps,
+                    pages=pages,
+                    executed_tests=executed_tests,
+                    candidate_pool=candidate_pool,
+                    exercised_element_keys=exercised_element_keys,
+                    base_url=base_url,
                 )
                 for nft in new_followup_tests:
                     n_sig = compute_test_signature(nft)
                     if n_sig not in candidate_pool and attempts_per_signature[n_sig] == 0:
                         candidate_pool[n_sig] = nft
                         total_candidates_generated += 1
-                        # Step 3: Dynamic historical evidence retrieval
+                        # Dynamic historical evidence retrieval
                         if n_sig not in history_by_sig and self.db_url and self.request.application_name:
                             try:
                                 past_attempts = get_test_execution_history(
@@ -899,7 +1140,9 @@ class AdaptiveExecutionEngine:
                                 persistence_errors.append(f"Historical query failed for signature '{n_sig}': {err_msg}")
                                 result.notes.append(f"Historical database query warning: {err_msg}")
 
-                # Log prioritization and execution decision
+                gaps = post_gaps
+
+                # Log comprehensive prioritization and execution decision
                 decisions_log.append({
                     "iteration": current_iteration,
                     "test_id": tc_to_run.id,
@@ -908,11 +1151,57 @@ class AdaptiveExecutionEngine:
                     "status": tc_to_run.status,
                     "outcome_kind": outcome_kind,
                     "total_score": selected_candidate.score.total_score,
-                    "explanation": selected_candidate.score.explanation,
+                    "score_breakdown": {
+                        "risk": selected_candidate.score.risk_score,
+                        "novelty": selected_candidate.score.novelty_score,
+                        "uncertainty": selected_candidate.score.uncertainty_score,
+                        "expected_coverage_gain": selected_candidate.score.expected_coverage_gain,
+                        "cost_penalty": selected_candidate.score.execution_cost_penalty,
+                    },
+                    "selection_reason": f"Ranked highest executable candidate ({selected_candidate.readiness}) with total score {selected_candidate.score.total_score:.2f}",
+                    "targeted_coverage_gaps": targeted_gaps,
+                    "targeted_elements": targeted_elements,
+                    "targeted_transitions": targeted_transitions,
+                    "coverage_before": {
+                        "page_coverage_pct": round(pre_metrics.get("page_coverage_pct", 0.0), 2),
+                        "element_coverage_pct": round(pre_metrics.get("element_coverage_pct", 0.0), 2),
+                        "transition_coverage_pct": round(pre_metrics.get("transition_coverage_pct", 0.0), 2),
+                    },
+                    "coverage_after": {
+                        "page_coverage_pct": round(current_metrics.get("page_coverage_pct", 0.0), 2),
+                        "element_coverage_pct": round(current_metrics.get("element_coverage_pct", 0.0), 2),
+                        "transition_coverage_pct": round(current_metrics.get("transition_coverage_pct", 0.0), 2),
+                    },
+                    "newly_observed_elements_count": newly_observed_els_count,
+                    "newly_exercised_elements": newly_exercised_els,
+                    "newly_verified_transitions": newly_verified_trans,
+                    "newly_visited_pages": newly_visited_routes,
+                    "has_coverage_gain": has_coverage_gain,
+                    "useful_evidence_produced": useful_evidence,
+                    "gaps_actually_covered": gaps_actually_covered,
+                    "competing_candidates_deferred": deferred_summaries,
                     "total_actions": total_browser_actions,
                     "consecutive_failures": consecutive_failures,
+                    "consecutive_zero_gain": consecutive_zero_gain,
+                    "explanation": selected_candidate.score.explanation,
                 })
                 completed_iterations += 1
+
+                # Check budget exhaustion before no-progress stopping
+                if completed_iterations >= self.config.max_iterations:
+                    termination_reason = "iteration_budget_exhausted"
+                    break
+                if len(executed_tests) >= self.config.max_executed_tests:
+                    termination_reason = "test_budget_exhausted"
+                    break
+
+                # Stop if consecutive zero coverage gain threshold reached
+                if (
+                    self.config.max_consecutive_zero_gain is not None
+                    and consecutive_zero_gain >= self.config.max_consecutive_zero_gain
+                ):
+                    termination_reason = "no_marginal_coverage_gain"
+                    break
 
         except Exception as exc:
             execution_error = f"{type(exc).__name__}: {str(exc)}"
@@ -941,6 +1230,7 @@ class AdaptiveExecutionEngine:
                 executed_tests=executed_tests,
                 total_retries=total_retries,
                 consecutive_failures=consecutive_failures,
+                consecutive_zero_gain=consecutive_zero_gain,
                 total_browser_actions=total_browser_actions,
                 termination_reason=termination_reason,
                 baseline_metrics=baseline_metrics,
@@ -955,6 +1245,190 @@ class AdaptiveExecutionEngine:
 
         return telemetry
 
+    @staticmethod
+    def _explain_termination(
+        reason: str,
+        iterations: int,
+        executed_tests_count: int,
+        elapsed_seconds: float,
+        browser_actions: int,
+        consecutive_failures: int,
+        consecutive_zero_gain: int,
+        config: AdaptiveExecutionConfig,
+    ) -> str:
+        """Provide human-readable explanation of why exploration stopped."""
+        if reason == "iteration_budget_exhausted":
+            return f"Exploration stopped: reached maximum configured iteration budget ({iterations}/{config.max_iterations})."
+        elif reason == "test_budget_exhausted":
+            return f"Exploration stopped: reached maximum configured test budget ({executed_tests_count}/{config.max_executed_tests})."
+        elif reason == "time_budget_exhausted":
+            return f"Exploration stopped: reached maximum elapsed time budget ({elapsed_seconds:.1f}s/{config.max_elapsed_seconds:.1f}s)."
+        elif reason == "browser_action_budget_exhausted":
+            return f"Exploration stopped: reached maximum browser action budget ({browser_actions}/{config.max_browser_actions})."
+        elif reason == "consecutive_failure_limit_reached":
+            return f"Exploration stopped: reached consecutive failure threshold ({consecutive_failures} failures)."
+        elif reason == "no_marginal_coverage_gain":
+            return f"Exploration stopped: {consecutive_zero_gain} consecutive executed tests produced zero marginal coverage gain."
+        elif reason == "no_eligible_candidates":
+            return "Exploration stopped: no further eligible candidate tests remaining in pool."
+        elif reason == "coverage_target_reached":
+            return f"Exploration completed: achieved target coverage threshold ({config.target_coverage_pct}%)."
+        elif reason == "browser_unavailable":
+            return "Exploration stopped: Playwright browser is unavailable."
+        elif reason == "execution_error":
+            return "Exploration stopped due to an unexpected execution error."
+        return f"Exploration stopped with reason: {reason}."
+
+    def _generate_followup_candidates(
+        self,
+        nodes: dict[str, InteractionNode],
+        edges: dict[str, InteractionEdge],
+        gaps: list[CoverageGap],
+        pages: list[PageSnapshot],
+        executed_tests: list[TestCase],
+        candidate_pool: dict[str, TestCase],
+        exercised_element_keys: set[str],
+        base_url: str = "",
+    ) -> list[TestCase]:
+        """Synthesize safe, deduplicated follow-up tests targeting newly discovered routes and unexercised elements."""
+        followups: list[TestCase] = []
+        existing_signatures = {compute_test_signature(tc) for tc in executed_tests}
+        existing_signatures.update(candidate_pool.keys())
+        existing_ids = {tc.id for tc in executed_tests}
+        existing_ids.update(tc.id for tc in candidate_pool.values())
+
+        # 1. Gap-recommended tests from coverage analyzer
+        gap_tests = generate_risk_based_tests(gaps, self.request, pages, executed_tests)
+        for gt in gap_tests:
+            sig = compute_test_signature(gt)
+            if sig not in existing_signatures and gt.id not in existing_ids:
+                existing_signatures.add(sig)
+                existing_ids.add(gt.id)
+                followups.append(gt)
+
+        # 2. Follow-up tests for unvisited discovered routes
+        for node_id, node in nodes.items():
+            if len(followups) >= 6:
+                break
+            if not getattr(node, "visited", False):
+                node_url = extract_node_url(node.url or node_id)
+                already_targeted = any(
+                    canonical_state_url(getattr(tc, "page_url", "") or "", base_url) == node_url
+                    or any(canonical_state_url(getattr(a, "selector", "") or "", base_url) == node_url for a in getattr(tc, "actions", []) or [])
+                    for tc in list(candidate_pool.values()) + executed_tests
+                )
+                if not already_targeted:
+                    route_tc = TestCase(
+                        id=f"FUNC-FOLLOWUP-ROUTE-{uuid4().hex[:6]}",
+                        title=f"Explore discovered route {node.title or node_url}",
+                        category="navigation",
+                        priority="medium",
+                        page_url=node_url,
+                        provenance="adaptive_followup",
+                        rationale=f"Addresses newly discovered application route '{node_url}'",
+                        source_observation=f"Discovered state: {node_url}",
+                        steps=[f"Navigate to {node_url}", "Verify container elements render without shell crash"],
+                        actions=[
+                            FunctionalAction(action="navigate", selector=node_url, description=f"Navigate to {node_url}"),
+                            FunctionalAction(action="wait_for", selector="body", description="Wait for page body"),
+                            FunctionalAction(action="assert_visible", selector="body", expected="body", description="Verify page body visible"),
+                        ],
+                        expected="Discovered route renders without navigation error",
+                    )
+                    if validate_functional_test_case(route_tc, base_url):
+                        is_safe, _ = validate_safety_pre_execution(route_tc, self.request)
+                        if is_safe:
+                            sig = compute_test_signature(route_tc)
+                            if sig not in existing_signatures and route_tc.id not in existing_ids:
+                                existing_signatures.add(sig)
+                                existing_ids.add(route_tc.id)
+                                followups.append(route_tc)
+
+        # 3. Follow-up tests for unexercised interactive elements on visited or newly discovered pages
+        for node_id, node in nodes.items():
+            if len(followups) >= 6:
+                break
+            node_url = extract_node_url(node.url or node_id)
+            for el in getattr(node, "interactive_elements", []) or []:
+                if len(followups) >= 6:
+                    break
+                el_key = extract_stable_element_id(el, node_url)
+                if el_key in exercised_element_keys:
+                    continue
+
+                tag = (el.get("tag") or "").lower()
+                sel = (el.get("selector") or "").strip()
+                if not sel and el.get("id"):
+                    sel = f"#{el['id']}"
+                if not sel:
+                    continue
+
+                # Deduplicate: check if any candidate in pool already targets this selector on this route
+                already_targets_el = any(
+                    canonical_state_url(getattr(tc, "page_url", "") or "", base_url) == node_url
+                    and any(getattr(a, "selector", "") == sel for a in getattr(tc, "actions", []) or [])
+                    for tc in list(candidate_pool.values()) + executed_tests
+                )
+                if already_targets_el:
+                    continue
+
+                # Safety checks
+                if not self.request.allow_mutations and tag in ("input", "textarea", "select"):
+                    continue
+
+                act_type = "fill" if tag in ("input", "textarea") else ("select" if tag == "select" else "click")
+                probe_action = FunctionalAction(
+                    action=act_type,
+                    selector=sel,
+                    value="Safe Test Input" if act_type == "fill" else "",
+                    description=f"Interact with {tag} {sel}",
+                )
+                if is_dangerous_consequential_action(probe_action):
+                    continue
+
+                el_label = (el.get("text") or el.get("aria_label") or el.get("id") or sel)[:30]
+                if act_type == "fill":
+                    actions = [
+                        FunctionalAction(action="navigate", selector=node_url, description=f"Navigate to {node_url}"),
+                        FunctionalAction(action="wait_for", selector=sel, description=f"Wait for {sel}"),
+                        FunctionalAction(action="fill", selector=sel, value="Safe Test Input", description=f"Fill {sel}"),
+                        FunctionalAction(action="assert_visible", selector=sel, expected=sel, description=f"Verify {sel} visible"),
+                    ]
+                    cat = "flow"
+                else:
+                    actions = [
+                        FunctionalAction(action="navigate", selector=node_url, description=f"Navigate to {node_url}"),
+                        FunctionalAction(action="wait_for", selector=sel, description=f"Wait for {sel}"),
+                        FunctionalAction(action="click", selector=sel, description=f"Click {sel}"),
+                        FunctionalAction(action="assert_visible", selector="body", expected="body", description="Verify interface responsive"),
+                    ]
+                    cat = "ui"
+
+                followup_tc = TestCase(
+                    id=f"FUNC-FOLLOWUP-EL-{uuid4().hex[:6]}",
+                    title=f"Interact with {tag} '{el_label}' on {node_url}",
+                    category=cat,
+                    priority="medium",
+                    page_url=node_url,
+                    provenance="adaptive_followup",
+                    rationale=f"Targets unexercised interactive element {el_key}",
+                    source_observation=f"Observed element: {el_key}",
+                    steps=[f"Navigate to {node_url}", f"Interact with {sel}", "Verify interface responsiveness"],
+                    actions=actions,
+                    expected=f"Element {sel} interaction succeeds without unhandled application error",
+                )
+
+                if validate_functional_test_case(followup_tc, base_url):
+                    is_safe, _ = validate_safety_pre_execution(followup_tc, self.request)
+                    if is_safe:
+                        sig = compute_test_signature(followup_tc)
+                        if sig not in existing_signatures and followup_tc.id not in existing_ids:
+                            existing_signatures.add(sig)
+                            existing_ids.add(followup_tc.id)
+                            followups.append(followup_tc)
+
+        return followups
+
     def _finalize_run(
         self,
         result: RunResult,
@@ -965,31 +1439,48 @@ class AdaptiveExecutionEngine:
         executed_tests: list[TestCase],
         total_retries: int,
         consecutive_failures: int,
-        total_browser_actions: int,
-        termination_reason: str,
-        baseline_metrics: dict[str, Any],
-        current_metrics: dict[str, Any],
-        nodes: dict[str, InteractionNode],
-        edges: dict[str, InteractionEdge],
-        decisions_log: list[dict[str, Any]],
+        consecutive_zero_gain: int = 0,
+        total_browser_actions: int = 0,
+        termination_reason: str = "no_eligible_candidates",
+        baseline_metrics: dict[str, Any] | None = None,
+        current_metrics: dict[str, Any] | None = None,
+        nodes: dict[str, InteractionNode] | None = None,
+        edges: dict[str, InteractionEdge] | None = None,
+        decisions_log: list[dict[str, Any]] | None = None,
         iteration_traces: list[dict[str, Any]] | None = None,
         execution_error: str | None = None,
         persistence_errors: list[str] | None = None,
     ) -> dict[str, Any]:
         """Safely calculate metrics, assemble telemetry, and merge test cases into RunResult."""
+        b_metrics = baseline_metrics or {}
+        c_metrics = current_metrics or {}
+        curr_nodes = nodes or {}
+        curr_edges = edges or {}
         try:
-            final_metrics = calculate_coverage_metrics(nodes, edges, executed_tests)
+            final_metrics = calculate_coverage_metrics(curr_nodes, curr_edges, executed_tests)
         except Exception:
-            final_metrics = dict(current_metrics)
+            final_metrics = dict(c_metrics)
 
         final_elapsed = round(time.perf_counter() - start_time, 2)
         flaky_sigs, defect_sigs, flaky_det, defect_det, outcome_cls = classify_test_outcomes(
             result.execution_attempts, current_application_name=self.request.application_name
         )
 
+        termination_expl = self._explain_termination(
+            reason=termination_reason,
+            iterations=completed_iterations,
+            executed_tests_count=len(executed_tests),
+            elapsed_seconds=final_elapsed,
+            browser_actions=total_browser_actions,
+            consecutive_failures=consecutive_failures,
+            consecutive_zero_gain=consecutive_zero_gain,
+            config=self.config,
+        )
+
         telemetry = {
             "enabled": True,
             "termination_reason": termination_reason,
+            "termination_explanation": termination_expl,
             "iterations_completed": completed_iterations,
             "candidates_generated": total_candidates_generated,
             "candidates_selected": candidates_selected_count,
@@ -997,8 +1488,11 @@ class AdaptiveExecutionEngine:
             "attempts_count": len(result.execution_attempts),
             "retries_count": total_retries,
             "consecutive_failures": consecutive_failures,
+            "consecutive_zero_gain": consecutive_zero_gain,
             "execution_error": execution_error,
             "persistence_errors": list(persistence_errors or []),
+            "persistence_status": "incomplete" if persistence_errors else "durable",
+            "durable_checkpoint_verified": False if persistence_errors else True,
             "flaky_signatures": flaky_sigs,
             "defect_signatures": defect_sigs,
             "flaky_details": flaky_det,
@@ -1012,15 +1506,32 @@ class AdaptiveExecutionEngine:
                 "browser_actions": f"{total_browser_actions}/{self.config.max_browser_actions}",
             },
             "coverage_delta": {
-                "initial_page_coverage_pct": round(baseline_metrics.get("page_coverage_pct", 0.0), 2),
+                "initial_page_coverage_pct": round(b_metrics.get("page_coverage_pct", 0.0), 2),
                 "final_page_coverage_pct": round(final_metrics.get("page_coverage_pct", 0.0), 2),
-                "initial_transition_coverage_pct": round(baseline_metrics.get("transition_coverage_pct", 0.0), 2),
+                "initial_element_coverage_pct": round(b_metrics.get("element_coverage_pct", 0.0), 2),
+                "final_element_coverage_pct": round(final_metrics.get("element_coverage_pct", 0.0), 2),
+                "initial_transition_coverage_pct": round(b_metrics.get("transition_coverage_pct", 0.0), 2),
                 "final_transition_coverage_pct": round(final_metrics.get("transition_coverage_pct", 0.0), 2),
+                "total_newly_exercised_elements": max(0, final_metrics.get("exercised_interactive_elements", 0) - b_metrics.get("exercised_interactive_elements", 0)),
+                "total_newly_verified_transitions": max(0, final_metrics.get("verified_transitions", 0) - b_metrics.get("verified_transitions", 0)),
             },
-            "prioritization_decisions": decisions_log,
+            "prioritization_decisions": list(decisions_log or []),
+            "decisions_log": list(decisions_log or []),
+            "browser_actions_executed": total_browser_actions,
+            "initial_coverage": b_metrics,
+            "final_coverage": final_metrics,
+            "iterations_executed": completed_iterations,
+            "max_iterations": self.config.max_iterations,
+            "max_browser_actions": self.config.max_browser_actions,
+            "time_elapsed_seconds": final_elapsed,
+            "max_execution_time_seconds": self.config.max_elapsed_seconds,
+            "candidates_selected_count": candidates_selected_count,
+            "total_candidates_generated": total_candidates_generated,
         }
 
         # Update RunResult in-place
+        if persistence_errors:
+            result.notes.append("Incomplete persistence: 1 or more execution attempts failed durable storage.")
         result.adaptive_telemetry = telemetry
         result.metrics["adaptive_iterations"] = float(completed_iterations)
         result.metrics["adaptive_tests_executed"] = float(len(executed_tests))
@@ -1036,6 +1547,33 @@ class AdaptiveExecutionEngine:
                 result.test_cases.append(tc)
                 existing_ids.add(tc.id)
 
+        # Merge all attempts' transition_verifications from result.execution_attempts onto result.test_cases
+        attempts_by_test: dict[str, list[TransitionVerificationResult]] = defaultdict(list)
+        for att in getattr(result, "execution_attempts", []) or []:
+            if att.test_id and getattr(att, "transition_verifications", None):
+                attempts_by_test[att.test_id].extend(att.transition_verifications)
+
+        for tc in result.test_cases:
+            if tc.id in attempts_by_test:
+                seen_att_ids: set[str] = set()
+                merged_tvs: list[TransitionVerificationResult] = []
+                for tv in attempts_by_test[tc.id]:
+                    tv_att_id = getattr(tv, "attempt_id", "") or getattr(tv, "transition_id", "") or id(tv)
+                    if tv_att_id not in seen_att_ids:
+                        seen_att_ids.add(tv_att_id)
+                        merged_tvs.append(tv)
+                for tv in getattr(tc, "transition_verifications", []) or []:
+                    tv_att_id = getattr(tv, "attempt_id", "") or getattr(tv, "transition_id", "") or id(tv)
+                    if tv_att_id not in seen_att_ids:
+                        seen_att_ids.add(tv_att_id)
+                        merged_tvs.append(tv)
+                tc.transition_verifications = merged_tvs
+                if merged_tvs:
+                    tc.retry_count = merged_tvs[-1].retry_count
+                    tc.execution_id = merged_tvs[-1].execution_id
+                    if merged_tvs[0].sequence_idx is not None:
+                        tc.sequence_idx = merged_tvs[0].sequence_idx
+
         return telemetry
 
     def _update_interaction_graph(
@@ -1047,9 +1585,11 @@ class AdaptiveExecutionEngine:
     ) -> None:
         """Update node visited state and edge transition verification strictly from observed evidence."""
         target_url = canonical_state_url(getattr(test_case, "page_url", "") or base_url, base_url)
-        if target_url and target_url in nodes:
+        tc_auth = getattr(test_case, "auth_status", "anonymous") or "anonymous"
+        target_node = ((nodes.find_node(target_url, auth_status=tc_auth) if hasattr(nodes, 'find_node') else nodes.get(target_url)) or nodes.get(target_url)) if target_url else None
+        if target_node:
             if getattr(test_case, "status", "") in ("passed", "failed"):
-                nodes[target_url].visited = True
+                target_node.visited = True
 
         status = getattr(test_case, "status", "")
         step_results = getattr(test_case, "step_results", []) or []
@@ -1059,13 +1599,26 @@ class AdaptiveExecutionEngine:
         if not step_results:
             return
 
-        current_state = target_url or base_url
+        current_state = target_node.id if target_node else (target_url or base_url)
+        transition_verifications = getattr(test_case, "transition_verifications", []) or []
 
         for idx, action in enumerate(actions):
             act_name = getattr(action, "action", "")
             sel = getattr(action, "selector", "") or getattr(action, "value", "")
             if not act_name:
                 continue
+
+            matched_tv = None
+            if transition_verifications:
+                for tv in transition_verifications:
+                    tv_step = getattr(tv, "step_index", None) if hasattr(tv, "step_index") else (tv.get("step_index") if isinstance(tv, dict) else None)
+                    tv_act = getattr(tv, "action_type", None) or getattr(tv, "action", "") or (tv.get("action_type") or tv.get("action") if isinstance(tv, dict) else "")
+                    if tv_step is not None and tv_step == (idx + 1):
+                        matched_tv = tv
+                        break
+                    elif tv_act == act_name:
+                        matched_tv = tv
+                        break
 
             # Match step result by index or action
             matched_sr = None
@@ -1077,18 +1630,27 @@ class AdaptiveExecutionEngine:
                         matched_sr = sr
                         break
 
-            if not matched_sr:
+            if not matched_sr and not matched_tv:
                 continue
 
-            step_status = getattr(matched_sr, "status", "")
-            if step_status == "passed" and status == "passed":
-                new_status = "verified"
-            elif step_status in ("failed", "error") or status in ("failed", "error"):
-                new_status = "failed"
-            elif status == "blocked" or step_status == "blocked":
-                new_status = "blocked"
+            if matched_tv:
+                new_status = getattr(matched_tv, "status", "") or (matched_tv.get("status") if isinstance(matched_tv, dict) else "")
+                tv_ev = getattr(matched_tv, "evidence", []) or (matched_tv.get("evidence") if isinstance(matched_tv, dict) else [])
+                evidence_text = "; ".join(tv_ev) if isinstance(tv_ev, list) else str(tv_ev)
+                tv_src = getattr(matched_tv, "source_state", "") or (matched_tv.get("source_state") if isinstance(matched_tv, dict) else "")
+                if tv_src:
+                    current_state = tv_src
             else:
-                new_status = "untested"
+                step_status = getattr(matched_sr, "status", "")
+                if step_status == "passed" and status == "passed":
+                    new_status = "verified"
+                elif step_status in ("failed", "error") or status in ("failed", "error"):
+                    new_status = "failed"
+                elif status == "blocked" or step_status == "blocked":
+                    new_status = "blocked"
+                else:
+                    new_status = "untested"
+                evidence_text = f"Executed step {matched_sr.step_number} in {test_case.id}: {matched_sr.actual_state or 'Observed'}"
 
             dest_state = ""
             if act_name == "navigate" and sel:
@@ -1103,37 +1665,52 @@ class AdaptiveExecutionEngine:
                     if matched_el and matched_el.get("href"):
                         dest_state = canonical_state_url(matched_el["href"], current_state)
 
-            # Match existing edges strictly by source, target, action and selector
-            for edge in edges.values():
-                # 1. Action must match
-                if edge.trigger_action != act_name:
-                    continue
-                # 2. Source must match current_state (if edge source is specified)
-                norm_edge_src = canonical_state_url(edge.source, base_url) if edge.source else ""
-                norm_curr_src = canonical_state_url(current_state, base_url) if current_state else ""
-                if norm_edge_src and norm_curr_src and norm_edge_src != norm_curr_src:
-                    continue
-                # 3. Target must match dest_state (if dest_state was identified)
-                norm_edge_tgt = canonical_state_url(edge.target, base_url) if edge.target else ""
-                norm_dest_tgt = canonical_state_url(dest_state, base_url) if dest_state else ""
-                if norm_dest_tgt and norm_edge_tgt and norm_edge_tgt != norm_dest_tgt:
-                    continue
-                # 4. If dest_state was not identified, but selector matches trigger_element
-                if not dest_state and sel and edge.trigger_element and sel not in edge.trigger_element:
-                    continue
+            if not dest_state and matched_tv:
+                dest_state = getattr(matched_tv, "target_state", "") or (matched_tv.get("target_state") if isinstance(matched_tv, dict) else "")
 
-                # Strict match: update with precedence
-                current_rank = STATUS_PRECEDENCE.get(edge.status, 0)
-                new_rank = STATUS_PRECEDENCE.get(new_status, 0)
-                if new_rank >= current_rank:
-                    edge.status = new_status
-                    edge.evidence = f"Executed step {matched_sr.step_number} in {test_case.id}: {matched_sr.actual_state or 'Observed'}"
-
-            # If a new destination was reached, ensure destination edge is tracked
             if dest_state:
                 edge_id = f"{current_state}->{dest_state}:{act_name}:{sel}"
-                if edge_id not in edges:
-                    edges[edge_id] = InteractionEdge(
+                target_edge = edges.get(edge_id)
+                if not target_edge:
+                    for e in edges.values():
+                        if e.trigger_action == act_name:
+                            norm_e_src = extract_node_url(e.source)
+                            norm_c_src = extract_node_url(current_state)
+                            norm_e_tgt = extract_node_url(e.target)
+                            norm_d_tgt = extract_node_url(dest_state)
+                            if norm_e_src and norm_c_src and norm_e_src == norm_c_src and norm_e_tgt and norm_d_tgt and norm_e_tgt == norm_d_tgt:
+                                target_edge = e
+                                break
+
+                t_run = getattr(test_case, "run_id", "") or (getattr(matched_tv, "run_id", "") if matched_tv else "") or getattr(self.request, "run_id", "")
+                t_retry = int(getattr(test_case, "retry_count", 0) or (getattr(matched_tv, "retry_count", 0) if matched_tv else 0) or 0)
+                t_exec_id = getattr(test_case, "execution_id", "") or (getattr(matched_tv, "execution_id", "") if matched_tv else "")
+                t_seq = getattr(matched_tv, "sequence_idx", None) if matched_tv else getattr(test_case, "sequence_idx", None)
+                t_step = getattr(matched_tv, "step_index", None) if matched_tv else (getattr(matched_sr, "step_number", None) if matched_sr else None)
+                t_id = (getattr(matched_tv, "attempt_id", "") or getattr(matched_tv, "transition_id", "")) if matched_tv else ""
+                if not t_id and t_step is not None:
+                    t_id = f"{t_run}:{test_case.id}:{t_exec_id}:{t_step}" if t_exec_id else (f"{t_run}_{test_case.id}_retry_{t_retry}_step_{t_step}" if t_retry > 0 else f"{t_run}_{test_case.id}_step_{t_step}")
+
+                attempt_record = {
+                    "attempt_id": t_id,
+                    "step_index": t_step,
+                    "retry_count": t_retry,
+                    "run_id": t_run,
+                    "execution_id": t_exec_id,
+                    "sequence_idx": t_seq,
+                    "test_id": test_case.id,
+                    "source_state": current_state,
+                    "target_state": dest_state,
+                    "action": act_name,
+                    "selector": sel,
+                    "status": new_status,
+                    "evidence": evidence_text,
+                    "timestamp": getattr(matched_tv, "timestamp", "") if matched_tv else "",
+                }
+                if target_edge is not None:
+                    target_edge.record_attempt(attempt_record)
+                else:
+                    new_edge = InteractionEdge(
                         id=edge_id,
                         source=current_state,
                         target=dest_state,
@@ -1141,9 +1718,47 @@ class AdaptiveExecutionEngine:
                         trigger_element=sel,
                         trigger_label=getattr(action, "description", "") or sel,
                         status=new_status,
-                        evidence=f"Executed step in {test_case.id}: {matched_sr.actual_state or 'Observed'}",
+                        evidence=evidence_text,
                     )
+                    new_edge.record_attempt(attempt_record)
+                    edges[edge_id] = new_edge
 
-            if dest_state and dest_state in nodes and new_status == "verified":
-                nodes[dest_state].visited = True
-                current_state = dest_state
+                if dest_state in nodes and new_status == "verified":
+                    nodes[dest_state].visited = True
+                    current_state = dest_state
+            elif sel:
+                # If no destination state was identified, match existing edges strictly by action and selector
+                for edge in edges.values():
+                    if edge.trigger_action != act_name:
+                        continue
+                    norm_edge_src = canonical_state_url(edge.source, base_url) if edge.source else ""
+                    norm_curr_src = canonical_state_url(current_state, base_url) if current_state else ""
+                    if norm_edge_src and norm_curr_src and norm_edge_src != norm_curr_src:
+                        continue
+                    if edge.trigger_element and (sel == edge.trigger_element or edge.trigger_element in sel or sel in edge.trigger_element):
+                        t_run = getattr(test_case, "run_id", "") or (getattr(matched_tv, "run_id", "") if matched_tv else "") or getattr(self.request, "run_id", "")
+                        t_retry = int(getattr(test_case, "retry_count", 0) or (getattr(matched_tv, "retry_count", 0) if matched_tv else 0) or 0)
+                        t_exec_id = getattr(test_case, "execution_id", "") or (getattr(matched_tv, "execution_id", "") if matched_tv else "")
+                        t_seq = getattr(matched_tv, "sequence_idx", None) if matched_tv else getattr(test_case, "sequence_idx", None)
+                        t_step = getattr(matched_tv, "step_index", None) if matched_tv else (getattr(matched_sr, "step_number", None) if matched_sr else None)
+                        t_id = (getattr(matched_tv, "attempt_id", "") or getattr(matched_tv, "transition_id", "")) if matched_tv else ""
+                        if not t_id and t_step is not None:
+                            t_id = f"{t_run}:{test_case.id}:{t_exec_id}:{t_step}" if t_exec_id else (f"{t_run}_{test_case.id}_retry_{t_retry}_step_{t_step}" if t_retry > 0 else f"{t_run}_{test_case.id}_step_{t_step}")
+
+                        attempt_record = {
+                            "attempt_id": t_id,
+                            "step_index": t_step,
+                            "retry_count": t_retry,
+                            "run_id": t_run,
+                            "execution_id": t_exec_id,
+                            "sequence_idx": t_seq,
+                            "test_id": test_case.id,
+                            "source_state": edge.source,
+                            "target_state": edge.target,
+                            "action": act_name,
+                            "selector": sel,
+                            "status": new_status,
+                            "evidence": f"Executed step {matched_sr.step_number} in {test_case.id}: {matched_sr.actual_state or 'Observed'}",
+                            "timestamp": getattr(matched_tv, "timestamp", "") if matched_tv else "",
+                        }
+                        edge.record_attempt(attempt_record)

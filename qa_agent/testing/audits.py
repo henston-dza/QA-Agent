@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import time
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.parse import urlparse
+from urllib.request import Request
 
 from qa_agent.core.models import Evidence, Finding, PageSnapshot, RunRequest, Severity
+from qa_agent.logic.element_semantics import prohibited_operation
+from qa_agent.logic.guarded_http import guarded_urlopen as urlopen
+from qa_agent.logic.safety import is_excluded_path, leads_to_this_computer, resolve_url, same_origin
 
 
 # ---------------------------------------------------------------------------
@@ -418,11 +422,14 @@ def check_csrf_protection(request: RunRequest, pages: list[PageSnapshot]) -> lis
                         if not action_url or action_url.startswith("javascript:"):
                             action_url = page.url
                         else:
-                            from urllib.parse import urljoin
-                            action_url = urljoin(page.url, action_url)
-                        
+                            action_url = resolve_url(page.url, action_url)
+                        # The probe really sends the form, so it stays on the website and away from consequences.
+                        if (not same_origin(action_url, request.url) or prohibited_operation(method.upper(), urlparse(action_url).path)
+                                or is_excluded_path(action_url, request.excluded_paths)):
+                            continue
+
                         req = Request(action_url, headers={"Accept": "application/json"}, method=method.upper())
-                        urlopen(req, timeout=3)
+                        urlopen(req, timeout=3, allow_loopback=leads_to_this_computer(request.url, request.run_id), same_origin_only=True)
                         
                         # If the server accepts it (2xx response) without a token, it might not be enforcing CSRF
                         reported_urls.add(page.url)
@@ -465,7 +472,7 @@ def check_rate_limiting(request: RunRequest, pages: list[PageSnapshot]) -> list[
         try:
             # Active probe: simple GET or POST depending on login
             req = Request(login_url, headers={"Accept": "text/html"}, method="GET")
-            resp = urlopen(req, timeout=3)
+            urlopen(req, timeout=3, allow_loopback=leads_to_this_computer(request.url, request.run_id), same_origin_only=True)
             # You'd normally POST invalid credentials here. For this implementation, 
             # we simulate by checking if a 429 is returned.
         except HTTPError as exc:

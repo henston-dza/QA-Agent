@@ -363,10 +363,11 @@ class TestAdaptiveEngine(unittest.TestCase):
             for i in range(10)
         ]
         result = self._create_mock_run_result(tests)
-        result.request.adaptive_config.max_elapsed_seconds = 0.05  # 50ms
+        # The engine stores its ranking before the first test. On a busy computer that alone took up to 0.7 seconds.
+        result.request.adaptive_config.max_elapsed_seconds = 2.0
 
         def mock_executor(test: TestCase, browser: Any):
-            time.sleep(0.06)  # Exceeds 50ms budget on first test
+            time.sleep(2.1)  # Exceeds the budget on the first test
             test.mark_passed("Passed")
 
         engine = AdaptiveExecutionEngine(

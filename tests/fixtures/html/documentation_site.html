@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Krypton Framework Documentation | v4.2</title>
+</head>
+<body>
+    <header class="docs-header">
+        <div class="brand-bar">
+            <a href="/docs" class="logo">Krypton Engine Docs</a>
+            <span class="version-badge">v4.2.0</span>
+        </div>
+        <div class="search-container">
+            <form action="/docs/search" method="get">
+                <input type="search" id="docs-search" name="q" placeholder="Search documentation, APIs, and guides..." />
+                <button type="submit">Search</button>
+            </form>
+        </div>
+    </header>
+
+    <div class="docs-layout">
+        <aside class="sidebar-nav" role="navigation" aria-label="Documentation Navigation">
+            <ul class="nav-tree">
+                <li><a href="/docs/intro">Introduction & Concepts</a></li>
+                <li><a href="/docs/installation">Installation</a></li>
+                <li><a href="/docs/quickstart">Quickstart Guide</a></li>
+                <li><a href="/docs/architecture">Core Architecture</a></li>
+                <li><a href="/docs/api-reference">API Reference</a></li>
+                <li><a href="/docs/benchmarks">Performance Benchmarks</a></li>
+                <li><a href="/docs/troubleshooting">Troubleshooting FAQ</a></li>
+            </ul>
+        </aside>
+
+        <main class="docs-content" role="main">
+            <h1>Getting Started with Krypton Engine</h1>
+            <p>Krypton is a high-throughput, memory-safe asynchronous execution runtime engineered for low-latency state machines.</p>
+
+            <section id="installation-section">
+                <h2>Installation via Package Manager</h2>
+                <p>Run the following command in your terminal:</p>
+                <pre><code class="language-bash">pip install krypton-engine==4.2.0</code></pre>
+            </section>
+
+            <section id="minimal-example">
+                <h2>Minimal Execution Pipeline</h2>
+                <p>Below is a production-ready asynchronous event loop configuration:</p>
+                <pre><code class="language-python">from krypton import Runtime, TaskPipeline
+
+app = Runtime(workers=4)
+
+@app.task(name="ingest")
+async def handle_packet(packet: bytes) -> dict:
+    return {"status": "ok", "bytes": len(packet)}
+
+app.run()</code></pre>
+            </section>
+
+            <section id="configuration-options">
+                <h2>Configuration Parameters</h2>
+                <table class="params-table">
+                    <thead>
+                        <tr>
+                            <th>Parameter</th>
+                            <th>Type</th>
+                            <th>Default</th>
+                            <th>Description</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <td><code>workers</code></td>
+                            <td>int</td>
+                            <td><code>4</code></td>
+                            <td>Number of native OS worker threads.</td>
+                        </tr>
+                        <tr>
+                            <td><code>max_memory_mb</code></td>
+                            <td>int</td>
+                            <td><code>1024</code></td>
+                            <td>Hard RAM limit before spill-to-disk.</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </section>
+
+            <section id="next-steps">
+                <h3>Related Reading</h3>
+                <ul>
+                    <li><a href="/docs/architecture#state-machine">State Machine Internals</a></li>
+                    <li><a href="/docs/benchmarks#latency">Latency Profiling Reports</a></li>
+                </ul>
+            </section>
+        </main>
+    </div>
+
+    <footer>
+        <p>Krypton Open Source Initiative | Licensed under Apache 2.0</p>
+    </footer>
+</body>
+</html>
+

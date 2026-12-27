@@ -41,7 +41,7 @@ jobs:
       - name: Install QA Agent and dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[browser,pdf,perf]"
+          pip install -e ".[browser,pdf,perf,test]"
           python -m playwright install --with-deps chromium
 
       - name: Run unit tests
@@ -93,8 +93,10 @@ jobs:
       - name: Run Autonomous QA Agent
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          # Through the environment, so that the shell takes the text of the input for arguments and not for commands.
+          RUN_FLAGS: ${{ inputs.run_flags }}
         run: |
-          python -m qa_agent run request.json --output artifacts ${{ inputs.run_flags }}
+          python -m qa_agent run request.json --output artifacts $RUN_FLAGS
 
       # ── 6. Upload artifacts ────────────────────────────────────────────────
       - name: Upload QA reports

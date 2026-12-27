@@ -9,12 +9,14 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin, urlparse
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from urllib.parse import urlparse
+from urllib.request import Request
 
+from qa_agent.browsering.sessions import open_guarded, start_browser
 from qa_agent.core.models import (
     Credentials,
     Evidence,
@@ -24,6 +26,10 @@ from qa_agent.core.models import (
     RunRequest,
     Severity,
 )
+from qa_agent.logic.element_semantics import is_prohibited_url
+from qa_agent.logic.guarded_http import guarded_urlopen as urlopen
+from qa_agent.logic.network_guard import SIGN_IN, authorized
+from qa_agent.logic.safety import is_excluded_path, leads_to_this_computer, same_origin
 
 
 # ---------------------------------------------------------------------------
@@ -171,21 +177,22 @@ def _login_as_role(page, role_account: RoleAccount, base_url: str, timeout_error
 
         # Submit
         s_sel = creds.submit_selector
-        try:
-            page.locator(s_sel).first.click(timeout=5000)
-        except Exception:
+        with authorized(page, SIGN_IN):
             try:
-                page.locator(
-                    'button[type="submit"], input[type="submit"], button:not([type])'
-                ).first.click(timeout=5000)
+                page.locator(s_sel).first.click(timeout=5000)
             except Exception:
-                page.locator(p_sel).first.press("Enter")
+                try:
+                    page.locator(
+                        'button[type="submit"], input[type="submit"], button:not([type])'
+                    ).first.click(timeout=5000)
+                except Exception:
+                    page.locator(p_sel).first.press("Enter")
 
-        try:
-            page.wait_for_load_state("networkidle", timeout=5000)
-        except Exception:
-            pass
-        page.wait_for_load_state("domcontentloaded", timeout=10000)
+            try:
+                page.wait_for_load_state("networkidle", timeout=5000)
+            except Exception:
+                pass
+            page.wait_for_load_state("domcontentloaded", timeout=10000)
 
         # Verify login succeeded — password field should be hidden
         try:
@@ -232,8 +239,11 @@ def _logout(page, base_url: str) -> None:
         pass
 
 
-def _discover_accessible_pages(page, base_url: str, max_pages: int = 20) -> list[str]:
-    """Discover pages accessible to the currently authenticated user."""
+def _discover_accessible_pages(page, base_url: str, max_pages: int = 20, excluded_paths: Iterable[str] = ()) -> list[str]:
+    """Discover pages accessible to the currently authenticated user.
+
+    Links that end the session or delete something are left out: opening them is the action.
+    """
     accessible: list[str] = []
     try:
         dom_data = page.evaluate("""() => {
@@ -253,6 +263,8 @@ def _discover_accessible_pages(page, base_url: str, max_pages: int = 20) -> list
                 continue
             # Strip fragments
             clean = url.split("#")[0].rstrip("/")
+            if is_prohibited_url(url) or is_excluded_path(url, excluded_paths):
+                continue
             if clean not in seen and len(seen) < max_pages:
                 seen.add(clean)
                 accessible.append(clean)
@@ -269,6 +281,12 @@ def _capture_evidence_screenshot(page, evidence_dir: Path, name: str) -> str | N
         return str(path)
     except Exception:
         return None
+
+
+def _open_session(browser, request: RunRequest):
+    """Context and page for one role. Its cookies and requests stay with the tested website."""
+    session = open_guarded(browser, request, {"viewport": {"width": 1440, "height": 900}})
+    return session.context, session.page
 
 
 def run_authorization_tests(
@@ -300,12 +318,11 @@ def run_authorization_tests(
     role_maps: list[RoleResourceMap] = []
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=request.headless)
+        browser = start_browser(pw.chromium, request.url, request.headless)
 
         # ── Phase 1: Discover accessible resources per role ──────────────
         for account in request.role_accounts:
-            ctx = browser.new_context(viewport={"width": 1440, "height": 900})
-            page = ctx.new_page()
+            ctx, page = _open_session(browser, request)
             resource_map = RoleResourceMap(account.role)
 
             try:
@@ -320,7 +337,7 @@ def run_authorization_tests(
 
                 # Discover accessible pages
                 resource_map.accessible_urls = _discover_accessible_pages(
-                    page, request.url, request.max_pages
+                    page, request.url, request.max_pages, request.excluded_paths
                 )
 
                 # Identify privileged routes
@@ -383,8 +400,7 @@ def run_authorization_tests(
             if not account:
                 continue
 
-            ctx = browser.new_context(viewport={"width": 1440, "height": 900})
-            page = ctx.new_page()
+            ctx, page = _open_session(browser, request)
             try:
                 logged_in = _login_as_role(page, account, request.url, PwTimeout)
                 if not logged_in:
@@ -440,8 +456,7 @@ def run_authorization_tests(
             if not account:
                 continue
 
-            ctx = browser.new_context(viewport={"width": 1440, "height": 900})
-            page = ctx.new_page()
+            ctx, page = _open_session(browser, request)
             try:
                 logged_in = _login_as_role(page, account, request.url, PwTimeout)
                 if not logged_in:
@@ -543,10 +558,11 @@ def _test_api_authorization(
     if not request.role_accounts or len(request.role_accounts) < 2:
         return findings
 
-    # Collect discovered API URLs
+    # Collect discovered API URLs. Role tokens belong to the tested application, never to others whose API a page uses.
     api_urls = sorted({
         url for snap in snapshots for url in snap.api_urls
-        if url.startswith(("http://", "https://"))
+        if any(same_origin(url, own) for own in (request.url, request.api_base_url or ""))
+        and not is_prohibited_url(url) and not is_excluded_path(url, request.excluded_paths)
     })[:15]
 
     if not api_urls:
@@ -562,8 +578,9 @@ def _test_api_authorization(
     lower_accounts = sorted_accounts[1:]
 
     for api_url in api_urls:
+        local = leads_to_this_computer(api_url, request.run_id)
         # ── Test 1: Unauthenticated access ───────────────────────────
-        unauth_result = _api_request(api_url, "GET", {})
+        unauth_result = _api_request(api_url, "GET", {}, local)
         if unauth_result and 200 <= unauth_result["status"] < 300:
             findings.append(Finding(
                 f"AUTHZ-004-UNAUTH-{abs(hash(api_url)) % 100000:05d}",
@@ -582,7 +599,7 @@ def _test_api_authorization(
 
         # ── Test 2: Invalid authentication ───────────────────────────
         invalid_headers = {"Authorization": "Bearer invalid-token-12345"}
-        invalid_result = _api_request(api_url, "GET", invalid_headers)
+        invalid_result = _api_request(api_url, "GET", invalid_headers, local)
         if invalid_result and 200 <= invalid_result["status"] < 300:
             findings.append(Finding(
                 f"AUTHZ-004-INVALID-{abs(hash(api_url)) % 100000:05d}",
@@ -599,12 +616,12 @@ def _test_api_authorization(
             ))
 
         # ── Test 3: Privileged role access ───────────────────────────
-        priv_result = _api_request(api_url, "GET", privileged_account.api_headers)
+        priv_result = _api_request(api_url, "GET", privileged_account.api_headers, local)
 
         # ── Test 4: Lower-privileged role access to privileged endpoints ─
         if priv_result and 200 <= priv_result["status"] < 300:
             for lower_acct in lower_accounts:
-                lower_result = _api_request(api_url, "GET", lower_acct.api_headers)
+                lower_result = _api_request(api_url, "GET", lower_acct.api_headers, local)
                 if lower_result and 200 <= lower_result["status"] < 300:
                     # Both roles got 200 — check if responses differ (data leakage)
                     priv_body = priv_result.get("body_preview", "")
@@ -641,15 +658,15 @@ def _test_api_authorization(
     return findings
 
 
-def _api_request(url: str, method: str, headers: dict[str, str]) -> dict[str, Any] | None:
-    """Make an API request and return sanitized result. Never logs tokens/cookies."""
+def _api_request(url: str, method: str, headers: dict[str, str], allow_loopback: bool | None = None) -> dict[str, Any] | None:
+    """Make an API request and return sanitized result. Never logs tokens/cookies, never takes them to another origin."""
     safe_headers = {"Accept": "application/json", "Content-Type": "application/json"}
     safe_headers.update({str(k): str(v) for k, v in headers.items()})
 
     try:
         req = Request(url, headers=safe_headers, method=method)
         t0 = time.perf_counter()
-        with urlopen(req, timeout=10) as response:
+        with urlopen(req, timeout=10, allow_loopback=allow_loopback, same_origin_only=True) as response:
             body = response.read(50_000)
             return {
                 "status": response.status,

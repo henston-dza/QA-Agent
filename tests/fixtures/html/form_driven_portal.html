@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>State Licensing Bureau | Municipal Permit Portal</title>
+</head>
+<body>
+    <header>
+        <div class="banner">
+            <h1>Municipal Business Permit Application</h1>
+            <p>Department of Commercial Affairs & Compliance</p>
+        </div>
+        <nav>
+            <a href="/portal/dashboard">Overview</a>
+            <a href="/portal/apply" class="active">New Permit</a>
+            <a href="/portal/lookup">Application Lookup</a>
+            <a href="/portal/guidelines">Regulations</a>
+        </nav>
+    </header>
+
+    <main>
+        <section class="form-container">
+            <h2>Commercial Entity Registration (Form B-201)</h2>
+            <p class="notice">All fields marked with an asterisk (*) are strictly mandatory under Municipal Code 14-A.</p>
+
+            <form id="permit-form" action="/portal/submit" method="post" enctype="multipart/form-data">
+                <fieldset>
+                    <legend>Business Identification</legend>
+
+                    <div class="field-row">
+                        <label for="biz-legal-name">Legal Corporate Name *</label>
+                        <input type="text" id="biz-legal-name" name="legal_name" required />
+                        <span class="invalid-feedback">Corporate name is required.</span>
+                    </div>
+
+                    <div class="field-row">
+                        <label for="tax-id">Federal Employer Identification Number (EIN) *</label>
+                        <input type="text" id="tax-id" name="ein" pattern="\d{2}-\d{7}" required placeholder="12-3456789" />
+                    </div>
+
+                    <div class="field-row">
+                        <label for="entity-type">Legal Entity Structure *</label>
+                        <select id="entity-type" name="entity_structure" required>
+                            <option value="">-- Select Structure --</option>
+                            <option value="llc">Limited Liability Company (LLC)</option>
+                            <option value="corp">Corporation (C-Corp or S-Corp)</option>
+                            <option value="sole_prop">Sole Proprietorship</option>
+                            <option value="non_profit">501(c)(3) Non-Profit</option>
+                        </select>
+                    </div>
+                </fieldset>
+
+                <fieldset>
+                    <legend>Premises & Zoning</legend>
+
+                    <div class="field-row">
+                        <label for="premise-address">Physical Premise Street Address *</label>
+                        <input type="text" id="premise-address" name="address" required />
+                    </div>
+
+                    <div class="field-row">
+                        <label for="zoning-district">Designated Municipal Zoning District *</label>
+                        <select id="zoning-district" name="zoning" required>
+                            <option value="commercial-1">Commercial C-1 (Retail / Service)</option>
+                            <option value="industrial-2">Light Industrial M-1</option>
+                            <option value="mixed-use">Mixed Commercial-Residential</option>
+                        </select>
+                    </div>
+
+                    <div class="field-row">
+                        <label for="deed-doc">Upload Lease Agreement or Property Deed (PDF) *</label>
+                        <input type="file" id="deed-doc" name="lease_document" accept=".pdf,.doc,.docx" required />
+                    </div>
+                </fieldset>
+
+                <fieldset>
+                    <legend>Applicant Attestation</legend>
+
+                    <div class="field-row checkbox-row">
+                        <input type="checkbox" id="affirm-truth" name="affirmation" value="true" required />
+                        <label for="affirm-truth">I swear under penalty of perjury that the representations provided herein are true, accurate, and complete.</label>
+                    </div>
+
+                    <div class="field-row checkbox-row">
+                        <input type="checkbox" id="inspection-consent" name="inspection_consent" value="true" required />
+                        <label for="inspection-consent">I consent to unannounced municipal site safety inspections during standard business hours.</label>
+                    </div>
+                </fieldset>
+
+                <div class="actions-row">
+                    <button type="submit" id="btn-submit-permit" class="primary-btn">Submit Official Application</button>
+                    <button type="reset" id="btn-reset-form" class="secondary-btn">Clear All Fields</button>
+                </div>
+            </form>
+        </section>
+
+        <section class="records-section">
+            <h3>Recent Public Filings in Your District</h3>
+            <table class="data-table" role="grid">
+                <thead>
+                    <tr>
+                        <th>Filing ID</th>
+                        <th>Entity Name</th>
+                        <th>Date Received</th>
+                        <th>Review Status</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td>FIL-2026-0891</td>
+                        <td>Helios Solar Systems LLC</td>
+                        <td>2026-10-14</td>
+                        <td><span class="status-badge approved">Approved</span></td>
+                    </tr>
+                    <tr>
+                        <td>FIL-2026-0892</td>
+                        <td>Harborview Artisan Bakery</td>
+                        <td>2026-10-22</td>
+                        <td><span class="status-badge under-review">Under Review</span></td>
+                    </tr>
+                </tbody>
+            </table>
+        </section>
+    </main>
+
+    <footer>
+        <p>Department of Municipal Administration | Official Portal | <a href="/portal/privacy">Data Retention Policy</a></p>
+    </footer>
+</body>
+</html>
+

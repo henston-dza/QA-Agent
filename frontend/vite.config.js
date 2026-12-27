@@ -6,7 +6,8 @@ export default defineConfig({
   server: {
     port: 3000,
     proxy: {
-      '/api': 'http://localhost:8000'
+      // Keeps the address of this page as the host, because the server refuses changes from pages of other websites.
+      '/api': { target: 'http://localhost:8000', changeOrigin: false }
     }
   },
   build: {

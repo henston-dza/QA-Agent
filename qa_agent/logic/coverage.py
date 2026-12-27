@@ -49,6 +49,15 @@ from qa_agent.logic.functional_planner import (
     validate_functional_test_case,
 )
 from qa_agent.logic.safety import is_workflow_mutation_authorized, same_origin
+from qa_agent.logic.state_intelligence import (
+    canonical_state_url,
+    compute_state_fingerprint,
+    format_node_id,
+    extract_node_url,
+    is_legacy_node_id,
+    InteractionNodeDict,
+    VALID_AUTH_STATUSES,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -56,8 +65,10 @@ from qa_agent.logic.safety import is_workflow_mutation_authorized, same_origin
 # ---------------------------------------------------------------------------
 
 STATUS_PRECEDENCE: dict[str, int] = {
-    "verified": 4,
-    "failed": 3,
+    "verified": 5,
+    "failed": 4,
+    "unexpected_transition": 3,
+    "inconclusive": 2,
     "blocked": 2,
     "untested": 1,
     "observed": 1,
@@ -65,37 +76,8 @@ STATUS_PRECEDENCE: dict[str, int] = {
 
 
 # ---------------------------------------------------------------------------
-# URL and Route Normalization
+# URL and Route Normalization (canonical_state_url imported from state_intelligence)
 # ---------------------------------------------------------------------------
-
-def canonical_state_url(url: str, base_url: str = "") -> str:
-    """Normalize state URLs while preserving hash-based SPA routes (#/path)."""
-    if not url:
-        return ""
-    url = url.strip()
-    if base_url and (url.startswith("#") or url.startswith("/")):
-        url = urljoin(base_url, url)
-
-    parsed = urlparse(url)
-    scheme = parsed.scheme.lower() if parsed.scheme else "http"
-    netloc = parsed.netloc.lower()
-    path = parsed.path or "/"
-
-    # Normalize hash fragment for SPAs (e.g. #/login, #/search)
-    fragment = parsed.fragment
-    if fragment:
-        if not fragment.startswith("/"):
-            fragment = "/" + fragment
-        if fragment.endswith("/") and len(fragment) > 2:
-            fragment = fragment.rstrip("/")
-        normalized_frag = f"#{fragment}"
-    else:
-        normalized_frag = ""
-
-    if path.endswith("/") and len(path) > 1:
-        path = path.rstrip("/")
-
-    return f"{scheme}://{netloc}{path}{normalized_frag}"
 
 
 def extract_stable_element_id(el: dict[str, Any], url: str) -> str:
@@ -109,24 +91,45 @@ def extract_stable_element_id(el: dict[str, Any], url: str) -> str:
     role = el.get("role") or ""
     text = (el.get("text") or "").strip()
     selector = el.get("selector") or ""
+    href = normalize_attr_value(el.get("href") or "")
+    dup_idx = el.get("_dup_idx")
 
     if el_id:
-        return f"{url}::{tag}#{el_id}"
-    if testid:
-        return f"{url}::{tag}[data-testid='{testid}']"
-    if name:
-        return f"{url}::{tag}[name='{name}']"
-    if rlink:
-        return f"{url}::{tag}[routerlink='{rlink}']"
-    if aria:
-        return f"{url}::{tag}[aria-label='{aria[:30]}']"
-    if role and text:
-        return f"{url}::{role}('{text[:20]}')"
-    if selector:
-        return f"{url}::{selector}"
-    if text:
-        return f"{url}::{tag}('{text[:20]}')"
-    return f"{url}::{tag}"
+        base = f"{url}::{tag}#{el_id}"
+    elif testid:
+        base = f"{url}::{tag}[data-testid='{testid}']"
+    elif name:
+        if text:
+            base = f"{url}::{tag}[name='{name}']('{text[:25]}')"
+        else:
+            base = f"{url}::{tag}[name='{name}']"
+    elif rlink:
+        if text:
+            base = f"{url}::{tag}[routerlink='{rlink}']('{text[:25]}')"
+        else:
+            base = f"{url}::{tag}[routerlink='{rlink}']"
+    elif aria:
+        if text:
+            base = f"{url}::{tag}[aria-label='{aria[:40]}']('{text[:30]}')"
+        else:
+            base = f"{url}::{tag}[aria-label='{aria[:40]}']"
+    elif role and text:
+        base = f"{url}::{role}('{text[:30]}')"
+    elif href:
+        if text:
+            base = f"{url}::{tag}[href='{href}']('{text[:25]}')"
+        else:
+            base = f"{url}::{tag}[href='{href}']"
+    elif selector:
+        base = f"{url}::{selector}"
+    elif text:
+        base = f"{url}::{tag}('{text[:30]}')"
+    else:
+        base = f"{url}::{tag}"
+
+    if dup_idx is not None:
+        base = f"{base}#dup{dup_idx}"
+    return base
 
 
 # ---------------------------------------------------------------------------
@@ -353,12 +356,35 @@ def _evaluate_transition_evidence(
     tc_status = getattr(tc, "status", "")
     failure_reason = getattr(tc, "failure_reason", "") or getattr(tc, "actual", "")
     step_results = getattr(tc, "step_results", []) or []
+    transition_verifications = getattr(tc, "transition_verifications", []) or []
 
     # 1. Blocked workflows cannot verify transitions
     if tc_status == "blocked":
         return "blocked", f"Workflow {tc.id} blocked: {failure_reason or 'Prerequisites missing'}"
 
-    # 2. Infrastructure error
+    # 2. Check transition verification results first (Phase 7.2)
+    if transition_verifications:
+        matched_tv = None
+        for tv in transition_verifications:
+            tv_step = getattr(tv, "step_index", None) if hasattr(tv, "step_index") else (tv.get("step_index") if isinstance(tv, dict) else None)
+            tv_act = getattr(tv, "action_type", None) or getattr(tv, "action", "") or (tv.get("action_type") or tv.get("action") if isinstance(tv, dict) else "")
+            if tv_step is not None and tv_step == (action_idx + 1):
+                matched_tv = tv
+                break
+            elif tv_act == action.action:
+                matched_tv = tv
+                break
+
+        if matched_tv:
+            tv_status = getattr(matched_tv, "status", "") or (matched_tv.get("status") if isinstance(matched_tv, dict) else "")
+            tv_evidence = getattr(matched_tv, "evidence", []) or (matched_tv.get("evidence") if isinstance(matched_tv, dict) else [])
+            tv_reason = getattr(matched_tv, "reason", "") or getattr(matched_tv, "failure_reason", "") or (matched_tv.get("reason") or matched_tv.get("failure_reason") if isinstance(matched_tv, dict) else "")
+            ev_str = "; ".join(tv_evidence) if isinstance(tv_evidence, list) else str(tv_evidence)
+            if tv_reason and tv_reason not in ev_str:
+                ev_str = f"{ev_str} (Reason: {tv_reason})" if ev_str else tv_reason
+            return tv_status, ev_str
+
+    # 3. Infrastructure error
     if tc_status == "error":
         return "failed", f"Execution error in {tc.id}: {failure_reason or 'Error occurred'}"
 
@@ -389,6 +415,21 @@ def _evaluate_transition_evidence(
     return "untested", "Discovered transition has not been verified"
 
 
+class InteractionGraph(tuple):
+    """Container for interaction graph supporting both tuple unpacking and attribute access."""
+
+    def __new__(cls, nodes: InteractionNodeDict | dict[str, InteractionNode], edges: dict[str, InteractionEdge]):
+        return super().__new__(cls, (nodes, edges))
+
+    @property
+    def nodes(self) -> InteractionNodeDict | dict[str, InteractionNode]:
+        return self[0]
+
+    @property
+    def edges(self) -> dict[str, InteractionEdge]:
+        return self[1]
+
+
 # ---------------------------------------------------------------------------
 # Application Interaction Graph
 # ---------------------------------------------------------------------------
@@ -398,9 +439,10 @@ def build_interaction_graph(
     test_cases: list[TestCase],
     flow_graph: list[list[str]] | None = None,
     base_url: str = "",
-) -> tuple[dict[str, InteractionNode], dict[str, InteractionEdge]]:
+    execution_attempts: list[Any] | None = None,
+) -> InteractionGraph:
     """Construct nodes and edges representing observed application behavior."""
-    nodes: dict[str, InteractionNode] = {}
+    nodes = InteractionNodeDict()
     edges: dict[str, InteractionEdge] = {}
 
     target_origin = base_url or (pages[0].url if pages else "")
@@ -411,61 +453,85 @@ def build_interaction_graph(
         if not norm_url or not same_origin(norm_url, target_origin):
             continue
 
-        if norm_url not in nodes:
-            nodes[norm_url] = InteractionNode(
-                id=norm_url,
+        snap_auth = getattr(p, "auth_status", "") or "anonymous"
+        if snap_auth not in VALID_AUTH_STATUSES:
+            snap_auth = "anonymous"
+        snap_flags = getattr(p, "context_flags", []) or []
+        snap_fp = compute_state_fingerprint(norm_url, snap_auth, snap_flags, target_origin)
+        node_id = format_node_id(norm_url, snap_auth, snap_fp, target_origin)
+
+        if node_id not in nodes:
+            nodes[node_id] = InteractionNode(
+                id=node_id,
                 url=norm_url,
                 title=p.title or norm_url,
                 discovered=True,
                 visited=True,
                 interactive_elements=[],
                 evidence_sources=["snapshot"],
+                auth_status=snap_auth,
+                state_fingerprint=snap_fp,
+                context_flags=list(snap_flags),
             )
         else:
-            nodes[norm_url].visited = True
-            if p.title and not nodes[norm_url].title:
-                nodes[norm_url].title = p.title
-            if "snapshot" not in nodes[norm_url].evidence_sources:
-                nodes[norm_url].evidence_sources.append("snapshot")
+            nodes[node_id].visited = True
+            if p.title and not nodes[node_id].title:
+                nodes[node_id].title = p.title
+            if "snapshot" not in nodes[node_id].evidence_sources:
+                nodes[node_id].evidence_sources.append("snapshot")
 
         # Collect interactive elements for node
-        seen_els = {extract_stable_element_id(el, norm_url) for el in nodes[norm_url].interactive_elements}
+        seen_els = {extract_stable_element_id(el, norm_url) for el in nodes[node_id].interactive_elements}
         for el in getattr(p, "interactive_elements", []) or []:
             el_key = extract_stable_element_id(el, norm_url)
             if el_key not in seen_els:
                 seen_els.add(el_key)
-                nodes[norm_url].interactive_elements.append(dict(el))
+                nodes[node_id].interactive_elements.append(dict(el))
 
         # Discover outgoing edges and neighbor nodes from page links
         for link in (getattr(p, "links", []) or []) + (getattr(p, "nav_links", []) or []):
             target_norm = canonical_state_url(link, norm_url)
             if not target_norm or not same_origin(target_norm, target_origin):
                 continue
-            if target_norm not in nodes:
-                nodes[target_norm] = InteractionNode(
-                    id=target_norm,
+
+            # Speculative link target has auth_status='unknown'
+            target_fp = compute_state_fingerprint(target_norm, "unknown", [], target_origin)
+            target_node_id = format_node_id(target_norm, "unknown", target_fp, target_origin)
+
+            if target_node_id not in nodes:
+                nodes[target_node_id] = InteractionNode(
+                    id=target_node_id,
                     url=target_norm,
                     title="",
                     discovered=True,
                     visited=False,
                     interactive_elements=[],
                     evidence_sources=[f"link_from:{norm_url}"],
+                    auth_status="unknown",
+                    state_fingerprint=target_fp,
+                    context_flags=[],
                 )
-            elif f"link_from:{norm_url}" not in nodes[target_norm].evidence_sources:
-                nodes[target_norm].evidence_sources.append(f"link_from:{norm_url}")
+            else:
+                existing_node = nodes.get(target_node_id)
+                if existing_node:
+                    if f"link_from:{norm_url}" not in existing_node.evidence_sources:
+                        existing_node.evidence_sources.append(f"link_from:{norm_url}")
+                    target_node_id = existing_node.id
 
             # Register observed edge with default status 'untested'
-            edge_id = f"{norm_url}->{target_norm}:navigate:link"
+            edge_id = f"{node_id}->{target_node_id}:navigate:link"
             if edge_id not in edges:
                 edges[edge_id] = InteractionEdge(
                     id=edge_id,
-                    source=norm_url,
-                    target=target_norm,
+                    source=node_id,
+                    target=target_node_id,
                     trigger_action="navigate",
                     trigger_element=f"a[href='{link}']",
                     trigger_label=link,
                     status="untested",
                     evidence=f"Discovered link on {norm_url}",
+                    source_state=snap_fp,
+                    target_state=target_fp,
                 )
 
     # 2. Add edges recorded in browser flow_graph
@@ -474,62 +540,87 @@ def build_interaction_graph(
             src_norm = canonical_state_url(pair[0], target_origin)
             tgt_norm = canonical_state_url(pair[1], target_origin)
             if src_norm and tgt_norm and same_origin(src_norm, target_origin) and same_origin(tgt_norm, target_origin):
-                if src_norm not in nodes:
-                    nodes[src_norm] = InteractionNode(id=src_norm, url=src_norm, discovered=True, visited=True)
-                if tgt_norm not in nodes:
-                    nodes[tgt_norm] = InteractionNode(id=tgt_norm, url=tgt_norm, discovered=True, visited=True)
-                edge_id = f"{src_norm}->{tgt_norm}:navigate:flow"
+                src_node = nodes.find_node(src_norm, auth_status="anonymous") or nodes.get(src_norm)
+                if not src_node:
+                    src_fp = compute_state_fingerprint(src_norm, "anonymous", [], target_origin)
+                    src_id = format_node_id(src_norm, "anonymous", src_fp, target_origin)
+                    src_node = InteractionNode(id=src_id, url=src_norm, discovered=True, visited=True, auth_status="anonymous", state_fingerprint=src_fp)
+                    nodes[src_id] = src_node
+                tgt_node = nodes.find_node(tgt_norm, auth_status="anonymous") or nodes.get(tgt_norm)
+                if not tgt_node:
+                    tgt_fp = compute_state_fingerprint(tgt_norm, "anonymous", [], target_origin)
+                    tgt_id = format_node_id(tgt_norm, "anonymous", tgt_fp, target_origin)
+                    tgt_node = InteractionNode(id=tgt_id, url=tgt_norm, discovered=True, visited=True, auth_status="anonymous", state_fingerprint=tgt_fp)
+                    nodes[tgt_id] = tgt_node
+
+                edge_id = f"{src_node.id}->{tgt_node.id}:navigate:flow"
                 if edge_id not in edges:
                     edges[edge_id] = InteractionEdge(
                         id=edge_id,
-                        source=src_norm,
-                        target=tgt_norm,
+                        source=src_node.id,
+                        target=tgt_node.id,
                         trigger_action="navigate",
                         trigger_element="browser_flow",
                         trigger_label="Crawl Navigation",
                         status="verified",
                         evidence="Recorded and traversed during browser exploration",
+                        source_state=src_node.state_fingerprint,
+                        target_state=tgt_node.state_fingerprint,
                     )
 
     # 3. Incorporate test cases, their executions, and transitions
     for tc in test_cases:
-        # Reconcile newly discovered pages from test case executions
         for snap in getattr(tc, "discovered_pages", []) or []:
             s_norm = canonical_state_url(snap.url, target_origin)
             if s_norm and same_origin(s_norm, target_origin):
-                if s_norm not in nodes:
-                    nodes[s_norm] = InteractionNode(
-                        id=s_norm,
+                s_auth = getattr(snap, "auth_status", "") or "anonymous"
+                s_flags = getattr(snap, "context_flags", []) or []
+                s_fp = compute_state_fingerprint(s_norm, s_auth, s_flags, target_origin)
+                s_id = format_node_id(s_norm, s_auth, s_fp, target_origin)
+                if s_id not in nodes:
+                    nodes[s_id] = InteractionNode(
+                        id=s_id,
                         url=s_norm,
                         title=snap.title or s_norm,
                         discovered=True,
                         visited=True,
                         interactive_elements=[],
                         evidence_sources=[f"execution_discovery:{tc.id}"],
+                        auth_status=s_auth,
+                        state_fingerprint=s_fp,
+                        context_flags=list(s_flags),
                     )
                 else:
-                    nodes[s_norm].visited = True
+                    nodes[s_id].visited = True
 
-                seen_els = {extract_stable_element_id(el, s_norm) for el in nodes[s_norm].interactive_elements}
+                seen_els = {extract_stable_element_id(el, s_norm) for el in nodes[s_id].interactive_elements}
                 for el in getattr(snap, "interactive_elements", []) or []:
                     el_key = extract_stable_element_id(el, s_norm)
                     if el_key not in seen_els:
                         seen_els.add(el_key)
-                        nodes[s_norm].interactive_elements.append(dict(el))
+                        nodes[s_id].interactive_elements.append(dict(el))
 
         tc_url = canonical_state_url(getattr(tc, "page_url", "") or target_origin, target_origin)
-        if tc_url and tc_url not in nodes and same_origin(tc_url, target_origin):
-            nodes[tc_url] = InteractionNode(
-                id=tc_url,
+        tc_auth = getattr(tc, "auth_status", "anonymous") or "anonymous"
+        tc_node = (nodes.find_node(tc_url, auth_status=tc_auth) or nodes.get(tc_url)) if tc_url else None
+        if tc_url and not tc_node and same_origin(tc_url, target_origin):
+            tc_fp = compute_state_fingerprint(tc_url, tc_auth, [], target_origin)
+            tc_id = format_node_id(tc_url, tc_auth, tc_fp, target_origin)
+            tc_node = InteractionNode(
+                id=tc_id,
                 url=tc_url,
                 title=getattr(tc, "title", ""),
                 discovered=True,
                 visited=getattr(tc, "status", "") in {"passed", "failed"},
                 interactive_elements=[],
                 evidence_sources=[f"test_case:{tc.id}"],
+                auth_status=tc_auth,
+                state_fingerprint=tc_fp,
             )
+            nodes[tc_id] = tc_node
 
-        current_state = tc_url or target_origin
+        current_node = tc_node or (list(nodes.values())[0] if nodes else None)
+        current_state = current_node.id if current_node else (tc_url or target_origin)
         actions = getattr(tc, "actions", []) or []
 
         for action_idx, action in enumerate(actions):
@@ -538,26 +629,51 @@ def build_interaction_graph(
 
             # Navigation transition
             if act_name == "navigate" and sel:
-                target_state = canonical_state_url(sel, current_state)
-                if target_state and same_origin(target_state, target_origin):
-                    if target_state not in nodes:
-                        nodes[target_state] = InteractionNode(
-                            id=target_state,
-                            url=target_state,
+                curr_url = extract_node_url(current_state)
+                target_url = canonical_state_url(sel, curr_url)
+                if target_url and same_origin(target_url, target_origin):
+                    curr_auth = getattr(nodes.get(current_state), "auth_status", "anonymous") if current_state in nodes else "anonymous"
+                    target_node = nodes.find_node(target_url, auth_status=curr_auth) or nodes.get(target_url)
+                    if not target_node:
+                        tgt_fp = compute_state_fingerprint(target_url, curr_auth, [], target_origin)
+                        tgt_id = format_node_id(target_url, curr_auth, tgt_fp, target_origin)
+                        target_node = InteractionNode(
+                            id=tgt_id,
+                            url=target_url,
                             title="",
                             discovered=True,
                             visited=tc.status in {"passed", "failed"},
                             interactive_elements=[],
                             evidence_sources=[f"test_case:{tc.id}"],
+                            auth_status=curr_auth,
+                            state_fingerprint=tgt_fp,
                         )
+                        nodes[tgt_id] = target_node
 
+                    target_state = target_node.id
                     edge_id = f"{current_state}->{target_state}:navigate:{sel}"
                     edge_status, edge_evidence = _evaluate_transition_evidence(
                         tc, action, current_state, target_state, action_idx
                     )
 
-                    # Update with precedence: verified > failed > blocked > untested
-                    if edge_id not in edges:
+                    target_edge = edges.get(edge_id)
+                    if not target_edge:
+                        for e in edges.values():
+                            if e.trigger_action == "navigate":
+                                norm_e_src = extract_node_url(e.source)
+                                norm_c_src = extract_node_url(current_state)
+                                norm_e_tgt = extract_node_url(e.target)
+                                norm_t_tgt = extract_node_url(target_state)
+                                if norm_e_src and norm_c_src and norm_e_src == norm_c_src and norm_e_tgt and norm_t_tgt and norm_e_tgt == norm_t_tgt:
+                                    target_edge = e
+                                    break
+
+                    if target_edge is not None:
+                        existing_status = target_edge.status
+                        if STATUS_PRECEDENCE.get(edge_status, 1) >= STATUS_PRECEDENCE.get(existing_status, 1):
+                            target_edge.status = edge_status
+                            target_edge.evidence = edge_evidence
+                    else:
                         edges[edge_id] = InteractionEdge(
                             id=edge_id,
                             source=current_state,
@@ -568,25 +684,39 @@ def build_interaction_graph(
                             status=edge_status,
                             evidence=edge_evidence,
                         )
-                    else:
-                        existing_status = edges[edge_id].status
-                        if STATUS_PRECEDENCE.get(edge_status, 1) >= STATUS_PRECEDENCE.get(existing_status, 1):
-                            edges[edge_id].status = edge_status
-                            edges[edge_id].evidence = edge_evidence
 
                     current_state = target_state
 
             # Click transition targeting an observed link or element with href
             elif act_name == "click" and sel:
-                if "href" in sel or current_state in nodes:
-                    node_els = nodes.get(current_state, InteractionNode(id="", url="")).interactive_elements
+                curr_node = nodes.get(current_state)
+                if curr_node:
+                    node_els = curr_node.interactive_elements
                     matched_el = next(
                         (el for el in node_els if el.get("selector") == sel or el.get("id") == sel.lstrip("#")),
                         None
                     )
                     if matched_el and matched_el.get("href"):
-                        target_state = canonical_state_url(matched_el["href"], current_state)
-                        if target_state and same_origin(target_state, target_origin):
+                        target_url = canonical_state_url(matched_el["href"], curr_node.url)
+                        if target_url and same_origin(target_url, target_origin):
+                            tgt_node = nodes.find_node(target_url, auth_status=curr_node.auth_status) or nodes.get(target_url)
+                            if not tgt_node:
+                                tgt_fp = compute_state_fingerprint(target_url, curr_node.auth_status, [], target_origin)
+                                tgt_id = format_node_id(target_url, curr_node.auth_status, tgt_fp, target_origin)
+                                tgt_node = InteractionNode(
+                                    id=tgt_id,
+                                    url=target_url,
+                                    title="",
+                                    discovered=True,
+                                    visited=tc.status in {"passed", "failed"},
+                                    interactive_elements=[],
+                                    evidence_sources=[f"test_case:{tc.id}"],
+                                    auth_status=curr_node.auth_status,
+                                    state_fingerprint=tgt_fp,
+                                )
+                                nodes[tgt_id] = tgt_node
+
+                            target_state = tgt_node.id
                             edge_id = f"{current_state}->{target_state}:click:{sel}"
                             edge_status, edge_evidence = _evaluate_transition_evidence(
                                 tc, action, current_state, target_state, action_idx
@@ -609,12 +739,153 @@ def build_interaction_graph(
                                     edges[edge_id].status = edge_status
                                     edges[edge_id].evidence = edge_evidence
 
+    # Phase 7.2 / Phase 7.2.2: Incorporate verified and observed state transitions from test transition_verifications
+    # Preserves full historical attempt sequence and ensures latest execution outcome is reflected on graph edge.
+    for tc in test_cases:
+        tvs = getattr(tc, "transition_verifications", []) or []
+        for tv in tvs:
+            src_id = getattr(tv, "source_state", "") or (tv.get("source_state") if isinstance(tv, dict) else "")
+            tgt_id = getattr(tv, "target_state", "") or (tv.get("target_state") if isinstance(tv, dict) else "")
+            tv_act = getattr(tv, "action_type", "") or getattr(tv, "action", "") or (tv.get("action_type") or tv.get("action") if isinstance(tv, dict) else "")
+            tv_sel = getattr(tv, "action_selector", "") or getattr(tv, "selector", "") or (tv.get("action_selector") or tv.get("selector") if isinstance(tv, dict) else "")
+            tv_stat = getattr(tv, "status", "") or (tv.get("status") if isinstance(tv, dict) else "")
+            tv_ev = getattr(tv, "evidence", []) or (tv.get("evidence") if isinstance(tv, dict) else [])
+            tv_ts = getattr(tv, "timestamp", "") or (tv.get("timestamp") if isinstance(tv, dict) else "")
+            ev_str = "; ".join(tv_ev) if isinstance(tv_ev, list) else str(tv_ev)
+
+            if src_id and tgt_id and tv_act:
+                edge_id = f"{src_id}->{tgt_id}:{tv_act}:{tv_sel}"
+                tv_step = getattr(tv, "step_index", None) if not isinstance(tv, dict) else tv.get("step_index")
+                tv_retry = getattr(tv, "retry_count", 0) if not isinstance(tv, dict) else (tv.get("retry_count") or 0)
+                tv_run = getattr(tv, "run_id", "") or (tv.get("run_id", "") if isinstance(tv, dict) else "") or getattr(tc, "run_id", "")
+                tv_exec_id = getattr(tv, "execution_id", "") or (tv.get("execution_id", "") if isinstance(tv, dict) else "") or getattr(tc, "execution_id", "")
+                tv_seq = getattr(tv, "sequence_idx", None) if not isinstance(tv, dict) else tv.get("sequence_idx")
+                if tv_seq is None:
+                    tv_seq = getattr(tc, "sequence_idx", None)
+                tv_trusted_utc = getattr(tv, "trusted_utc", None) if not isinstance(tv, dict) else tv.get("trusted_utc")
+                tv_tc_id = getattr(tc, "id", "") or "unknown"
+                tv_id = getattr(tv, "attempt_id", "") or getattr(tv, "transition_id", "") or (tv.get("attempt_id") if isinstance(tv, dict) else "") or (tv.get("transition_id", "") if isinstance(tv, dict) else "")
+                if not tv_id and tv_step is not None:
+                    tv_id = f"{tv_run}:{tv_tc_id}:{tv_exec_id}:{tv_step}" if tv_exec_id else (f"{tv_run}_{tv_tc_id}_retry_{tv_retry}_step_{tv_step}" if tv_retry > 0 else f"{tv_run}_{tv_tc_id}_step_{tv_step}")
+
+                attempt_record = {
+                    "attempt_id": tv_id,
+                    "step_index": tv_step,
+                    "retry_count": tv_retry,
+                    "run_id": tv_run,
+                    "execution_id": tv_exec_id,
+                    "sequence_idx": tv_seq,
+                    "test_id": tv_tc_id,
+                    "source_state": src_id,
+                    "target_state": tgt_id,
+                    "action": tv_act,
+                    "selector": tv_sel,
+                    "status": tv_stat,
+                    "evidence": ev_str,
+                    "timestamp": tv_ts,
+                }
+                if tv_trusted_utc is not None:
+                    attempt_record["trusted_utc"] = tv_trusted_utc
+                if edge_id in edges:
+                    edges[edge_id].record_attempt(attempt_record)
+                else:
+                    new_edge = InteractionEdge(
+                        id=edge_id,
+                        source=src_id,
+                        target=tgt_id,
+                        trigger_action=tv_act,
+                        trigger_element=tv_sel,
+                        trigger_label=tv_sel or tv_act,
+                        status=tv_stat,
+                        evidence=ev_str,
+                    )
+                    new_edge.record_attempt(attempt_record)
+                    edges[edge_id] = new_edge
+
+    if execution_attempts:
+        for att in execution_attempts:
+            att_tvs = getattr(att, "transition_verifications", []) or []
+            for tv in att_tvs:
+                src_id = getattr(tv, "source_state", "") or (tv.get("source_state") if isinstance(tv, dict) else "")
+                tgt_id = getattr(tv, "target_state", "") or (tv.get("target_state") if isinstance(tv, dict) else "")
+                tv_act = getattr(tv, "action_type", "") or getattr(tv, "action", "") or (tv.get("action_type") or tv.get("action") if isinstance(tv, dict) else "")
+                tv_sel = getattr(tv, "action_selector", "") or getattr(tv, "selector", "") or (tv.get("action_selector") or tv.get("selector") if isinstance(tv, dict) else "")
+                tv_stat = getattr(tv, "status", "") or (tv.get("status") if isinstance(tv, dict) else "")
+                tv_ev = getattr(tv, "evidence", []) or (tv.get("evidence") if isinstance(tv, dict) else [])
+                tv_ts = getattr(tv, "timestamp", "") or (tv.get("timestamp") if isinstance(tv, dict) else "")
+                ev_str = "; ".join(tv_ev) if isinstance(tv_ev, list) else str(tv_ev)
+
+                if src_id and tgt_id and tv_act:
+                    edge_id = f"{src_id}->{tgt_id}:{tv_act}:{tv_sel}"
+                    tv_step = getattr(tv, "step_index", None) if not isinstance(tv, dict) else tv.get("step_index")
+                    tv_retry = getattr(tv, "retry_count", 0) if not isinstance(tv, dict) else (tv.get("retry_count") or 0)
+                    tv_run = getattr(tv, "run_id", "") or (tv.get("run_id", "") if isinstance(tv, dict) else "") or getattr(att, "run_id", "")
+                    tv_exec_id = getattr(tv, "execution_id", "") or (tv.get("execution_id", "") if isinstance(tv, dict) else "") or getattr(att, "execution_id", "")
+                    tv_seq = getattr(tv, "sequence_idx", None) if not isinstance(tv, dict) else tv.get("sequence_idx")
+                    tv_trusted_utc = getattr(tv, "trusted_utc", None) if not isinstance(tv, dict) else tv.get("trusted_utc")
+                    tv_tc_id = getattr(att, "test_id", "") or "unknown"
+                    tv_id = getattr(tv, "attempt_id", "") or getattr(tv, "transition_id", "") or (tv.get("attempt_id") if isinstance(tv, dict) else "") or (tv.get("transition_id", "") if isinstance(tv, dict) else "")
+                    if not tv_id and tv_step is not None:
+                        tv_id = f"{tv_run}:{tv_tc_id}:{tv_exec_id}:{tv_step}" if tv_exec_id else (f"{tv_run}_{tv_tc_id}_retry_{tv_retry}_step_{tv_step}" if tv_retry > 0 else f"{tv_run}_{tv_tc_id}_step_{tv_step}")
+
+                    attempt_record = {
+                        "attempt_id": tv_id,
+                        "step_index": tv_step,
+                        "retry_count": tv_retry,
+                        "run_id": tv_run,
+                        "execution_id": tv_exec_id,
+                        "sequence_idx": tv_seq,
+                        "test_id": tv_tc_id,
+                        "source_state": src_id,
+                        "target_state": tgt_id,
+                        "action": tv_act,
+                        "selector": tv_sel,
+                        "status": tv_stat,
+                        "evidence": ev_str,
+                        "timestamp": tv_ts,
+                    }
+                    if tv_trusted_utc is not None:
+                        attempt_record["trusted_utc"] = tv_trusted_utc
+                    if edge_id in edges:
+                        edges[edge_id].record_attempt(attempt_record)
+                    else:
+                        new_edge = InteractionEdge(
+                            id=edge_id,
+                            source=src_id,
+                            target=tgt_id,
+                            trigger_action=tv_act,
+                            trigger_element=tv_sel,
+                            trigger_label=tv_sel or tv_act,
+                            status=tv_stat,
+                            evidence=ev_str,
+                        )
+                        new_edge.record_attempt(attempt_record)
+                        edges[edge_id] = new_edge
+
     # Normalize any legacy status values ('observed' -> 'untested')
     for edge in edges.values():
         if edge.status == "observed":
             edge.status = "untested"
 
-    return nodes, edges
+    # Populate state fingerprints and state linkage
+    for node in nodes.values():
+        if not getattr(node, "state_fingerprint", ""):
+            node.state_fingerprint = compute_state_fingerprint(
+                node.url,
+                getattr(node, "auth_status", "unknown"),
+                getattr(node, "context_flags", []),
+                target_origin,
+            )
+
+    for edge in edges.values():
+        src_n = nodes.get(edge.source)
+        if not getattr(edge, "source_state", "") and src_n:
+            edge.source_state = src_n.state_fingerprint
+        tgt_n = nodes.get(edge.target)
+        if not getattr(edge, "target_state", "") and tgt_n:
+            edge.target_state = tgt_n.state_fingerprint
+
+    return InteractionGraph(nodes, edges)
 
 
 # ---------------------------------------------------------------------------
@@ -635,23 +906,24 @@ def calculate_coverage_metrics(
     4. attempted_transitions == verified + failed
     5. assertions_executed == passed + failed; 0 executed yields 0.0% pass rate
     """
-    discovered_pages_list = sorted(nodes.keys())
-    visited_pages_list = sorted([url for url, node in nodes.items() if node.visited])
+    discovered_urls = sorted({extract_node_url(node.url or node.id) for node in nodes.values() if (node.url or node.id)})
+    visited_urls = sorted({extract_node_url(node.url or node.id) for node in nodes.values() if node.visited and (node.url or node.id)})
 
-    total_discovered_pages = len(discovered_pages_list)
-    total_visited_pages = len(visited_pages_list)
+    total_discovered_pages = len(discovered_urls)
+    total_visited_pages = len(visited_urls)
     page_cov_pct = (
         round((total_visited_pages / total_discovered_pages) * 100, 1)
         if total_discovered_pages > 0
         else 0.0
     )
 
-    # Interactive elements coverage
+    # Interactive elements coverage (keyed by stable element identity per canonical page)
     all_observed_elements: dict[str, dict[str, Any]] = {}
-    for node_url, node in nodes.items():
+    for node_id, node in nodes.items():
+        page_url = extract_node_url(node.url or node.id)
         for el in node.interactive_elements:
-            key = extract_stable_element_id(el, node_url)
-            all_observed_elements[key] = {**el, "page_url": node_url}
+            key = extract_stable_element_id(el, page_url)
+            all_observed_elements[key] = {**el, "page_url": page_url}
 
     total_observed_elements = len(all_observed_elements)
 
@@ -726,15 +998,36 @@ def calculate_coverage_metrics(
     )
     element_cov_pct = round(max(0.0, min(100.0, raw_element_cov)), 1)
 
-    # Mutually exclusive transition accounting
+    # Mutually exclusive transition accounting (Phase 7.2 / Phase 7.2.2)
     total_discovered_transitions = len(edges)
     verified_transitions = sum(1 for e in edges.values() if e.status == "verified")
     failed_transitions = sum(1 for e in edges.values() if e.status == "failed")
     blocked_transitions = sum(1 for e in edges.values() if e.status == "blocked")
+    inconclusive_transitions = sum(1 for e in edges.values() if e.status == "inconclusive")
+    unexpected_transitions = sum(1 for e in edges.values() if e.status == "unexpected_transition")
     untested_transitions = sum(1 for e in edges.values() if e.status in {"untested", "observed"})
 
-    # Lifecycle aggregate: attempted = verified + failed
-    attempted_transitions = verified_transitions + failed_transitions
+    # Historical and attempt aggregations
+    all_edge_histories = [att for e in edges.values() for att in getattr(e, "history", [])]
+    total_execution_attempts = len(all_edge_histories)
+    historical_successful_attempts = sum(1 for att in all_edge_histories if att.get("status") == "verified")
+    historical_failed_attempts = sum(1 for att in all_edge_histories if att.get("status") == "failed")
+    historical_inconclusive_attempts = sum(1 for att in all_edge_histories if att.get("status") == "inconclusive")
+
+    if total_execution_attempts > 0:
+        historical_transition_success_rate_pct = round((historical_successful_attempts / total_execution_attempts) * 100.0, 1)
+    else:
+        historical_transition_success_rate_pct = 0.0
+
+    # Invariant: attempted transitions include all executed transitions whose verification was evaluated
+    # Blocked and untested transitions strictly excluded from the verification rate denominator.
+    attempted_transitions = verified_transitions + failed_transitions + inconclusive_transitions + unexpected_transitions
+
+    transition_verification_rate_pct = (
+        round((verified_transitions / attempted_transitions) * 100, 1)
+        if attempted_transitions > 0
+        else 0.0
+    )
 
     transition_cov_pct = (
         round((verified_transitions / total_discovered_transitions) * 100, 1)
@@ -786,8 +1079,8 @@ def calculate_coverage_metrics(
     return {
         "discovered_pages": total_discovered_pages,
         "visited_pages": total_visited_pages,
-        "discovered_pages_list": discovered_pages_list,
-        "visited_pages_list": visited_pages_list,
+        "discovered_pages_list": discovered_urls,
+        "visited_pages_list": visited_urls,
         "page_coverage_pct": page_cov_pct,
         "page_coverage_explanation": f"{page_cov_pct}% ({total_visited_pages} of {total_discovered_pages} discovered application routes visited)",
         "observed_interactive_elements": total_observed_elements,
@@ -800,9 +1093,17 @@ def calculate_coverage_metrics(
         "verified_transitions": verified_transitions,
         "failed_transitions": failed_transitions,
         "blocked_transitions": blocked_transitions,
+        "inconclusive_transitions": inconclusive_transitions,
+        "unexpected_transitions": unexpected_transitions,
         "untested_transitions": untested_transitions,
+        "total_execution_attempts": total_execution_attempts,
+        "historical_successful_attempts": historical_successful_attempts,
+        "historical_failed_attempts": historical_failed_attempts,
+        "historical_inconclusive_attempts": historical_inconclusive_attempts,
+        "historical_transition_success_rate_pct": historical_transition_success_rate_pct,
+        "transition_verification_rate_pct": transition_verification_rate_pct,
         "transition_coverage_pct": transition_cov_pct,
-        "transition_coverage_explanation": f"{transition_cov_pct}% ({verified_transitions} of {total_discovered_transitions} discovered state transitions verified; {attempted_transitions} attempted, {untested_transitions} untested, {failed_transitions} failed, {blocked_transitions} blocked)",
+        "transition_coverage_explanation": f"{transition_cov_pct}% ({verified_transitions} of {total_discovered_transitions} discovered state transitions verified; {attempted_transitions} attempted, {untested_transitions} untested, {failed_transitions} failed, {blocked_transitions} blocked, {inconclusive_transitions} inconclusive, {unexpected_transitions} unexpected; verification rate {transition_verification_rate_pct}%)",
         "assertions_executed": total_assertions_executed,
         "assertions_passed": total_assertions_passed,
         "assertions_failed": total_assertions_failed,
@@ -830,8 +1131,8 @@ def calculate_incremental_coverage(
     recommendations, and credit summaries strictly supported by execution evidence.
     """
     all_observed_elements = {
-        extract_stable_element_id(el, node_url): el
-        for node_url, node in nodes.items()
+        extract_stable_element_id(el, extract_node_url(node.url or node.id)): el
+        for node_id, node in nodes.items()
         for el in node.interactive_elements
     }
 
@@ -974,12 +1275,13 @@ def analyze_coverage_gaps(
         page_errors[p_url] = page_errors.get(p_url, 0) + err_count
 
     # 1. Untested Pages/Routes
-    for url, node in nodes.items():
-        if url not in tested_urls:
+    for node_id, node in nodes.items():
+        node_url = extract_node_url(node.url or node.id)
+        if node_url not in tested_urls:
             reasons: list[str] = []
             score = 0.0
 
-            url_lower = url.lower()
+            url_lower = node_url.lower()
             if any(k in url_lower for k in ("login", "auth", "register", "signup")):
                 score += 35.0
                 reasons.append("Critical authentication/identity journey is untested")
@@ -1005,15 +1307,15 @@ def analyze_coverage_gaps(
                     score += 15.0
                     reasons.append(f"Route contains {inputs_count} interactive form inputs requiring validation")
 
-            outgoing = [e for e in edges.values() if e.source == url and e.status in {"untested", "observed"}]
+            outgoing = [e for e in edges.values() if (e.source == node_id or extract_node_url(e.source) == node_url) and e.status in {"untested", "observed"}]
             if outgoing:
                 bonus = min(len(outgoing) * 5.0, 20.0)
                 score += bonus
                 reasons.append(f"{len(outgoing)} discovered outgoing transition(s) remain unexercised")
 
-            if page_errors.get(url, 0) > 0:
+            if page_errors.get(node_url, 0) > 0:
                 score += 15.0
-                reasons.append(f"Observed {page_errors[url]} console/network errors on this route")
+                reasons.append(f"Observed {page_errors[node_url]} console/network errors on this route")
 
             priority = "high" if score >= 45.0 else ("medium" if score >= 25.0 else "low")
             reasons.append("Untested interaction gap identified for test prioritization; interaction is not assumed defective.")
@@ -1021,11 +1323,11 @@ def analyze_coverage_gaps(
             gaps.append(CoverageGap(
                 id=f"GAP-PAGE-{gap_idx:03d}",
                 category="page_route",
-                target=url,
+                target=node_url,
                 priority=priority,
                 score=round(score, 1),
                 reasons=reasons,
-                source_observation=f"Discovered state: {url} (sources: {', '.join(node.evidence_sources)})",
+                source_observation=f"Discovered state: {node_url} (sources: {', '.join(node.evidence_sources)})",
             ))
             gap_idx += 1
 
@@ -1317,6 +1619,9 @@ def analyze_coverage(
                 "visited": n.visited,
                 "interactive_elements_count": len(n.interactive_elements),
                 "evidence_sources": n.evidence_sources,
+                "auth_status": getattr(n, "auth_status", "anonymous"),
+                "state_fingerprint": getattr(n, "state_fingerprint", ""),
+                "context_flags": getattr(n, "context_flags", []),
             }
             for n in nodes.values()
         ],
@@ -1330,6 +1635,9 @@ def analyze_coverage(
                 "trigger_label": e.trigger_label,
                 "status": e.status,
                 "evidence": e.evidence,
+                "source_state": getattr(e, "source_state", ""),
+                "target_state": getattr(e, "target_state", ""),
+                "expected_postcondition": getattr(e, "expected_postcondition", ""),
             }
             for e in edges.values()
         ],

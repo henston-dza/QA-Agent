@@ -1,10 +1,18 @@
 """Visual-regression comparison: pixel diff, dark-mode diff, overlap findings, CLS score."""
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
 from qa_agent.core.models import Evidence, Finding, PageSnapshot, Severity
+
+
+def _approved(expected: Path, screenshot: str, detail: str) -> Evidence:
+    """The approved picture this screenshot was compared with. The run keeps a copy: the approved one may be replaced later, and only files of a run are served."""
+    copy = Path(screenshot).with_name(f"baseline-{expected.name}")
+    shutil.copy2(expected, copy)
+    return Evidence("baseline", str(copy), detail)
 
 
 def compare_against_baseline(
@@ -14,7 +22,8 @@ def compare_against_baseline(
     version: str = "approved",
     approve: bool = False,
 ) -> tuple[list[Finding], list[str]]:
-    baseline = Path(baseline_dir) / version
+    effective_baseline = os.environ.get("QA_BASELINE_DIR") if str(baseline_dir) == "baseline" and os.environ.get("QA_BASELINE_DIR") else baseline_dir
+    baseline = Path(effective_baseline) / version
     baseline.mkdir(parents=True, exist_ok=True)
     findings: list[Finding] = []
     notes: list[str] = []
@@ -31,9 +40,9 @@ def compare_against_baseline(
             if not expected.exists():
                 if approve:
                     shutil.copy2(page.screenshot, expected)
-                    notes.append(f"Approved visual baseline v{version} created for {page.url} ({page.browser}).")
+                    notes.append(f"Visual baseline \"{version}\" created for {page.url} ({page.browser}).")
                 else:
-                    notes.append(f"No approved visual baseline v{version} for {page.url}; comparison skipped.")
+                    notes.append(f"No visual baseline \"{version}\" for {page.url}; comparison skipped.")
             else:
                 ratio = _pixel_diff_ratio(expected, page.screenshot)
                 if ratio is not None and ratio > threshold:
@@ -48,7 +57,7 @@ def compare_against_baseline(
                         "Review screenshot diff, fix unintended UI changes, or approve a new baseline.",
                         [
                             Evidence("screenshot", page.screenshot, "Current screenshot"),
-                            Evidence("baseline", str(expected), "Approved baseline"),
+                            _approved(expected, page.screenshot, "Approved baseline"),
                         ],
                     ))
 
@@ -59,9 +68,9 @@ def compare_against_baseline(
             if not dark_expected.exists():
                 if approve:
                     shutil.copy2(page.dark_screenshot, dark_expected)
-                    notes.append(f"Approved dark-mode baseline v{version} created for {page.url} ({page.browser}).")
+                    notes.append(f"Dark-mode baseline \"{version}\" created for {page.url} ({page.browser}).")
                 else:
-                    notes.append(f"No approved dark baseline v{version} for {page.url}; comparison skipped.")
+                    notes.append(f"No dark-mode baseline \"{version}\" for {page.url}; comparison skipped.")
             else:
                 dark_ratio = _pixel_diff_ratio(dark_expected, page.dark_screenshot)
                 if dark_ratio is not None and dark_ratio > threshold:
@@ -76,7 +85,7 @@ def compare_against_baseline(
                         "Review dark-mode screenshot diff and approve a new baseline if the change is intentional.",
                         [
                             Evidence("screenshot", page.dark_screenshot, "Current dark screenshot"),
-                            Evidence("baseline", str(dark_expected), "Approved dark baseline"),
+                            _approved(dark_expected, page.dark_screenshot, "Approved dark baseline"),
                         ],
                     ))
 

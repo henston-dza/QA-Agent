@@ -395,6 +395,113 @@ class TestLiveJuiceShopSmoke(unittest.TestCase):
 
             print("\n[OK] Phase C: Real browser run persisted to SQLite and successfully recovered.")
 
+    def test_08_live_transition_verification_navigation(self):
+        """Test 8 (Phase 7.2): Live transition verification for real browser navigation."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ev_dir = Path(tmp_dir) / "evidence"
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            req = RunRequest(
+                url=JUICE_SHOP_URL,
+                application_name="OWASP Juice Shop",
+                headless=True,
+            )
+            executor = FunctionalExecutor(req, ev_dir)
+            tc = TestCase(
+                id="FUNC-LIVE-TV-001",
+                title="Live Navigation Transition Verification",
+                category="navigation",
+                priority="P1",
+                actions=[
+                    FunctionalAction(action="navigate", value=JUICE_SHOP_URL),
+                    FunctionalAction(action="navigate", value="http://localhost:3001/#/search"),
+                    FunctionalAction(action="assert_visible", selector="mat-toolbar"),
+                ],
+                expected="Navigation to search route verified with transition result",
+            )
+            executor.execute_suite([tc])
+
+            self.assertEqual(tc.status, "passed")
+            self.assertTrue(hasattr(tc, "transition_verifications"))
+            self.assertGreaterEqual(len(tc.transition_verifications), 2)
+            nav_tv = next((tv for tv in tc.transition_verifications if "search" in str(tv.target_state) or "search" in str(tv.action_selector)), None)
+            self.assertIsNotNone(nav_tv)
+            self.assertEqual(nav_tv.status, "verified")
+            print("\n[OK] Test 8: Live navigation transition verified on real Juice Shop.")
+
+    def test_09_live_transition_verification_dialog_state(self):
+        """Test 9 (Phase 7.2): Live transition verification for banner/dialog state change on same URL."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ev_dir = Path(tmp_dir) / "evidence"
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            req = RunRequest(
+                url=JUICE_SHOP_URL,
+                application_name="OWASP Juice Shop",
+                headless=True,
+            )
+            executor = FunctionalExecutor(req, ev_dir)
+            tc = TestCase(
+                id="FUNC-LIVE-TV-002",
+                title="Live Dialog State Transition Verification",
+                category="navigation",
+                priority="P1",
+                actions=[
+                    FunctionalAction(action="navigate", value=JUICE_SHOP_URL),
+                    FunctionalAction(
+                        action="click",
+                        selector="button[aria-label='Close Welcome Banner']",
+                        optional=True,
+                        expected="element_hidden:app-welcome-banner",
+                    ),
+                    FunctionalAction(action="assert_visible", selector="mat-toolbar"),
+                ],
+                expected="Banner interaction produces observable transition or pass",
+            )
+            executor.execute_suite([tc])
+
+            self.assertEqual(tc.status, "passed")
+            self.assertGreaterEqual(len(tc.transition_verifications), 1)
+            print("\n[OK] Test 9: Live DOM dialog/banner state transition observed.")
+
+    def test_10_live_transition_verification_invalid_login(self):
+        """Test 10 (Phase 7.2): Live transition verification accurately diagnoses invalid login on real browser."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ev_dir = Path(tmp_dir) / "evidence"
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            req = RunRequest(
+                url=JUICE_SHOP_URL,
+                application_name="OWASP Juice Shop",
+                credentials=Credentials(
+                    username="invalid_test_user@juice-sh.op",
+                    password="InvalidPassword999!",
+                    authenticated_selector="button#navbarLogout",
+                    session_cookie_name="token",
+                ),
+                headless=True,
+            )
+            executor = FunctionalExecutor(req, ev_dir)
+            tc = TestCase(
+                id="FUNC-LIVE-TV-003",
+                title="Live Invalid Login Transition",
+                category="authentication",
+                priority="P1",
+                setup_actions=[
+                    FunctionalAction(action="navigate", value="http://localhost:3001/#/login"),
+                    FunctionalAction(action="click", selector="button[aria-label='Close Welcome Banner']", optional=True),
+                    FunctionalAction(action="fill", selector="#email", value="invalid_test_user@juice-sh.op"),
+                    FunctionalAction(action="fill", selector="#password", value="InvalidPassword999!"),
+                    FunctionalAction(action="click", selector="#loginButton"),
+                ],
+                actions=[
+                    FunctionalAction(action="assert_visible", selector="#navbarAccount"),
+                ],
+                expected="Invalid login must be diagnosed without granting false authentication",
+            )
+            executor.execute_suite([tc])
+
+            self.assertIn(tc.status, ("failed", "blocked"))
+            self.assertEqual(tc.failure_diagnosis, "invalid_credentials")
+            print("\n[OK] Test 10: Live invalid credentials transition verified on real Juice Shop.")
+
 
 if __name__ == "__main__":
     unittest.main()
