@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router'
 
 const DEFAULT_FORM = {
   url: '',
@@ -33,9 +33,13 @@ const DEFAULT_FORM = {
   test_boundary_values: false,
   test_negative_inputs: false,
   test_button_functionality: false,
+  workflow_mode: 'autonomous',
+  excluded_paths: '',
+  timeout_seconds: 300,
 }
 
 const SAMPLE_FORM = {
+  ...DEFAULT_FORM,
   url: 'https://demo.company.com',
   application_name: 'Online Banking Portal',
   description: 'Customers can transfer funds, view transactions, pay bills, manage beneficiaries and apply for loans.',
@@ -67,6 +71,7 @@ const SAMPLE_FORM = {
   test_boundary_values: false,
   test_negative_inputs: false,
   test_button_functionality: false,
+  workflow_mode: 'autonomous',
 }
 
 const BROWSER_CHOICES = ['chromium', 'firefox', 'webkit']
@@ -84,8 +89,66 @@ function toNumber(value, fallback) {
   return Number.isFinite(parsed) ? parsed : fallback
 }
 
+// Only options that have an effect in the chosen mode are offered.
+const TOGGLES = [
+  ['allow_mutations', 'Allow changes to test data', true],
+  ['allow_production', 'Allow production', true],
+  ['headless', 'Headless mode', true],
+  ['mobile_emulation', 'Mobile emulation'],
+  ['security_authorized', 'Security authorized'],
+  ['allow_active_security_probes', 'Active security probes'],
+  ['parallel_browsers', 'Parallel browsers'],
+  ['test_logout', 'Logout validation'],
+  ['test_session_timeout', 'Session timeout'],
+  ['rate_limit_check', 'Rate limiting'],
+  ['file_upload_check', 'File upload checks'],
+  ['test_keyboard_navigation', 'Keyboard navigation'],
+  ['test_boundary_values', 'Boundary value testing'],
+  ['test_negative_inputs', 'Negative testing'],
+  ['test_button_functionality', 'Button validation'],
+]
+
+function hostOf(url) {
+  try {
+    return new URL(url.trim()).host || 'Web Application'
+  } catch {
+    return 'Web Application'
+  }
+}
+
+function buildPayload(form) {
+  const { username, password, ...rest } = form
+  return {
+    ...rest,
+    url: form.url.trim(),
+    application_name: form.application_name.trim() || hostOf(form.url),
+    description: form.description.trim(),
+    credentials: { username: username.trim(), password },
+    user_roles: splitLines(form.user_roles),
+    expected_workflows: splitLines(form.expected_workflows),
+    business_rules: splitLines(form.business_rules),
+    test_priorities: splitLines(form.test_priorities),
+    excluded_paths: splitLines(form.excluded_paths),
+    api_documentation_url: form.api_documentation_url.trim() || null,
+    api_base_url: form.api_base_url.trim() || null,
+    max_pages: toNumber(form.max_pages, 15),
+    max_depth: toNumber(form.max_depth, 2),
+    timeout_seconds: toNumber(form.timeout_seconds, 300),
+  }
+}
+
+async function errorText(response) {
+  const text = await response.text()
+  try {
+    return JSON.parse(text).detail || text
+  } catch {
+    return text
+  }
+}
+
 export default function Dashboard({ showOnlyTable = false }) {
   const [runs, setRuns] = useState([])
+  const [activeRuns, setActiveRuns] = useState([])
   const [loading, setLoading] = useState(true)
   const [searchQuery, setSearchQuery] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -98,6 +161,10 @@ export default function Dashboard({ showOnlyTable = false }) {
 
   const loadRuns = async () => {
     setLoading(true)
+    fetch('/api/active-runs')
+      .then(response => (response.ok ? response.json() : []))
+      .then(data => setActiveRuns(Array.isArray(data) ? data : []))
+      .catch(() => setActiveRuns([]))
     try {
       const response = await fetch('/api/runs')
       const data = await response.json()
@@ -151,12 +218,16 @@ export default function Dashboard({ showOnlyTable = false }) {
 
   const totalRuns = runs.length
   const completedRuns = runs.filter(run => run.status === 'completed').length
-  const failedRuns = runs.filter(run => run.status === 'error').length
-  const pendingRuns = Math.max(totalRuns - completedRuns - failedRuns, 0)
+  const failedRuns = runs.filter(run => ['error', 'failed'].includes(run.status)).length
+  const blockedRuns = runs.filter(run => run.status === 'blocked').length
+  const pendingRuns = activeRuns.length
   const totalFindings = runs.reduce((acc, run) => acc + (run.findings_count || 0), 0)
-  const avgScore = runs.length
-    ? Math.round(runs.reduce((acc, run) => acc + (run.accessibility_score || 0), 0) / runs.length)
-    : 0
+  const assessedScores = runs
+    .map(run => run.accessibility_score)
+    .filter(score => score !== null && score !== undefined && typeof score === 'number')
+  const avgScore = assessedScores.length
+    ? Math.round(assessedScores.reduce((acc, score) => acc + score, 0) / assessedScores.length)
+    : null
 
   const filteredRuns = useMemo(() => {
     const term = searchQuery.toLowerCase()
@@ -186,57 +257,19 @@ export default function Dashboard({ showOnlyTable = false }) {
     setMessage('')
     setSubmitting(true)
 
-    const payload = {
-      url: form.url.trim(),
-      application_name: form.application_name.trim() || 'Web Application',
-      description: form.description.trim(),
-      credentials: {
-        username: form.username.trim(),
-        password: form.password,
-      },
-      user_roles: splitLines(form.user_roles),
-      expected_workflows: splitLines(form.expected_workflows),
-      business_rules: splitLines(form.business_rules),
-      test_priorities: splitLines(form.test_priorities),
-      environment: form.environment,
-      api_documentation_url: form.api_documentation_url.trim() || null,
-      api_base_url: form.api_base_url.trim() || null,
-      max_pages: toNumber(form.max_pages, 15),
-      max_depth: toNumber(form.max_depth, 2),
-      browser_names: form.browser_names,
-      mobile_emulation: form.mobile_emulation,
-      security_authorized: form.security_authorized,
-      allow_active_security_probes: form.allow_active_security_probes,
-      parallel_browsers: form.parallel_browsers,
-      test_logout: form.test_logout,
-      test_session_timeout: form.test_session_timeout,
-      csrf_check: form.csrf_check,
-      rate_limit_check: form.rate_limit_check,
-      file_upload_check: form.file_upload_check,
-      test_keyboard_navigation: form.test_keyboard_navigation,
-      allow_mutations: form.allow_mutations,
-      allow_production: form.allow_production,
-      headless: form.headless,
-      test_boundary_values: form.test_boundary_values,
-      test_negative_inputs: form.test_negative_inputs,
-      test_button_functionality: form.test_button_functionality,
-    }
-
     try {
-      const response = await fetch('/api/runs', {
+      const response = await fetch('/api/runs/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(buildPayload(form)),
       })
 
       if (!response.ok) {
-        throw new Error(await response.text())
+        throw new Error(await errorText(response))
       }
 
       const data = await response.json()
-      setMessage(`Run ${data.run_id} started successfully.`)
       setForm(prev => ({ ...prev, password: '' }))
-      await loadRuns()
       navigate(`/runs/${data.run_id}`)
     } catch (error) {
       setMessage(`Unable to start the run. ${error instanceof Error ? error.message : 'Check the backend server.'}`)
@@ -246,38 +279,10 @@ export default function Dashboard({ showOnlyTable = false }) {
   }
 
   const handleCopyRequest = async () => {
-    const payload = {
-      url: form.url.trim(),
-      application_name: form.application_name.trim() || 'Web Application',
-      description: form.description.trim(),
-      credentials: { username: form.username.trim(), password: form.password },
-      user_roles: splitLines(form.user_roles),
-      expected_workflows: splitLines(form.expected_workflows),
-      business_rules: splitLines(form.business_rules),
-      test_priorities: splitLines(form.test_priorities),
-      environment: form.environment,
-      api_documentation_url: form.api_documentation_url.trim() || null,
-      api_base_url: form.api_base_url.trim() || null,
-      max_pages: toNumber(form.max_pages, 15),
-      max_depth: toNumber(form.max_depth, 2),
-      browser_names: form.browser_names,
-      mobile_emulation: form.mobile_emulation,
-      security_authorized: form.security_authorized,
-      allow_active_security_probes: form.allow_active_security_probes,
-      parallel_browsers: form.parallel_browsers,
-      test_logout: form.test_logout,
-      test_session_timeout: form.test_session_timeout,
-      csrf_check: form.csrf_check,
-      rate_limit_check: form.rate_limit_check,
-      file_upload_check: form.file_upload_check,
-      test_keyboard_navigation: form.test_keyboard_navigation,
-      allow_mutations: form.allow_mutations,
-      allow_production: form.allow_production,
-      headless: form.headless,
-    }
-
+    // The clipboard is readable by other programs, so the password stays out of it.
+    const payload = buildPayload({ ...form, password: '' })
     await navigator.clipboard.writeText(JSON.stringify(payload, null, 2))
-    setMessage('Request JSON copied to the clipboard.')
+    setMessage('Request JSON copied to the clipboard, without the password.')
   }
 
   const reportFormats = [
@@ -336,6 +341,7 @@ export default function Dashboard({ showOnlyTable = false }) {
 
   const sampleRun = () => setForm({ ...SAMPLE_FORM })
   const resetForm = () => setForm(DEFAULT_FORM)
+  const autonomous = form.workflow_mode === 'autonomous'
 
   return (
     <div>
@@ -350,6 +356,7 @@ export default function Dashboard({ showOnlyTable = false }) {
             <input
               type="text"
               placeholder="Search runs..."
+              aria-label="Search runs"
               className="search-input"
               value={searchQuery}
               onChange={(event) => setSearchQuery(event.target.value)}
@@ -367,8 +374,8 @@ export default function Dashboard({ showOnlyTable = false }) {
             <div className="section-kicker">Run intake</div>
             <h2>Build the request the agent needs</h2>
             <p>
-              Provide the app URL, credentials, workflows, priorities, and execution flags.
-              The backend already supports these fields, so the form submits a real QA run.
+              Only the application URL is required. Add an account to test what lies behind the sign-in,
+              priorities to steer the test, and paths the agent must not open.
             </p>
             <div className="request-actions">
               <button className="btn btn-primary" type="button" onClick={sampleRun} disabled={submitting}>Load banking sample</button>
@@ -379,19 +386,72 @@ export default function Dashboard({ showOnlyTable = false }) {
           </div>
 
           <form className="request-form" onSubmit={handleSubmit}>
+            <div style={{ marginBottom: '1.25rem', padding: '1rem', background: 'var(--bg-card, rgba(255,255,255,0.03))', border: '1px solid var(--bg-border)', borderRadius: 'var(--radius-md)' }}>
+              <div style={{ fontWeight: 600, fontSize: '0.9rem', marginBottom: '0.5rem' }}>Testing Workflow Mode</div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+                <label style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.25rem',
+                  padding: '0.75rem',
+                  border: `2px solid ${form.workflow_mode === 'autonomous' ? 'var(--primary, #3b82f6)' : 'var(--bg-border)'}`,
+                  borderRadius: 'var(--radius-sm)',
+                  cursor: 'pointer',
+                  background: form.workflow_mode === 'autonomous' ? 'rgba(59, 130, 246, 0.08)' : 'transparent',
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 600 }}>
+                    <input
+                      type="radio"
+                      name="workflow_mode"
+                      value="autonomous"
+                      checked={form.workflow_mode === 'autonomous'}
+                      onChange={() => setForm({ ...form, workflow_mode: 'autonomous' })}
+                    />
+                    <span>⚡ Autonomous Workflow Testing</span>
+                  </div>
+                  <span className="text-muted" style={{ fontSize: '0.8rem', marginLeft: '1.5rem' }}>
+                    Explores the website, derives scenarios from what it finds, runs them, recovers where it is safe and reports defects with evidence.
+                  </span>
+                </label>
+                <label style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.25rem',
+                  padding: '0.75rem',
+                  border: `2px solid ${form.workflow_mode === 'exploratory' ? 'var(--primary, #3b82f6)' : 'var(--bg-border)'}`,
+                  borderRadius: 'var(--radius-sm)',
+                  cursor: 'pointer',
+                  background: form.workflow_mode === 'exploratory' ? 'rgba(59, 130, 246, 0.08)' : 'transparent',
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 600 }}>
+                    <input
+                      type="radio"
+                      name="workflow_mode"
+                      value="exploratory"
+                      checked={form.workflow_mode === 'exploratory'}
+                      onChange={() => setForm({ ...form, workflow_mode: 'exploratory' })}
+                    />
+                    <span>🔍 Exploratory Audit (Legacy)</span>
+                  </div>
+                  <span className="text-muted" style={{ fontSize: '0.8rem', marginLeft: '1.5rem' }}>
+                    Broad application crawling, passive security checks, accessibility scoring, and exploratory functional tests.
+                  </span>
+                </label>
+              </div>
+            </div>
             <div className="form-grid">
               <label className="form-field">
                 <span>Application URL</span>
-                <input required value={form.url} onChange={event => setForm({ ...form, url: event.target.value })} placeholder="https://example.test" />
+                <input required value={form.url} onChange={event => setForm({ ...form, url: event.target.value })} placeholder="https://your-qa-target.example" />
               </label>
               <label className="form-field">
                 <span>Application name</span>
                 <input value={form.application_name} onChange={event => setForm({ ...form, application_name: event.target.value })} placeholder="Online Banking Portal" />
               </label>
-              <label className="form-field form-field--wide">
+              {!autonomous && <label className="form-field form-field--wide">
                 <span>Description</span>
                 <textarea rows="3" value={form.description} onChange={event => setForm({ ...form, description: event.target.value })} placeholder="Describe the product and its primary workflows." />
-              </label>
+              </label>}
               <label className="form-field">
                 <span>Username</span>
                 <input value={form.username} onChange={event => setForm({ ...form, username: event.target.value })} placeholder="admin@test.com" />
@@ -410,18 +470,18 @@ export default function Dashboard({ showOnlyTable = false }) {
                 <span>Expected workflows</span>
                 <textarea rows="3" value={form.expected_workflows} onChange={event => setForm({ ...form, expected_workflows: event.target.value })} placeholder="Log in\nView transactions\nTransfer funds" />
               </label>
-              <label className="form-field form-field--wide">
+              {!autonomous && <label className="form-field form-field--wide">
                 <span>Business rules</span>
                 <textarea rows="3" value={form.business_rules} onChange={event => setForm({ ...form, business_rules: event.target.value })} placeholder="Transfers should fail when funds are insufficient." />
-              </label>
+              </label>}
               <label className="form-field form-field--wide">
                 <span>Test priorities</span>
                 <textarea rows="2" value={form.test_priorities} onChange={event => setForm({ ...form, test_priorities: event.target.value })} placeholder="authentication\ncheckout\nsecurity" />
               </label>
-              <label className="form-field">
+              {!autonomous && <label className="form-field">
                 <span>User roles</span>
                 <textarea rows="2" value={form.user_roles} onChange={event => setForm({ ...form, user_roles: event.target.value })} placeholder="Admin\nCustomer" />
-              </label>
+              </label>}
 
               <label className="form-field">
                 <span>Max pages</span>
@@ -431,9 +491,19 @@ export default function Dashboard({ showOnlyTable = false }) {
                 <span>Max depth</span>
                 <input type="number" min="1" value={form.max_depth} onChange={event => setForm({ ...form, max_depth: event.target.value })} />
               </label>
+              {autonomous && <>
+                <label className="form-field">
+                  <span>Time budget (seconds)</span>
+                  <input type="number" min="30" max="3600" value={form.timeout_seconds} onChange={event => setForm({ ...form, timeout_seconds: event.target.value })} />
+                </label>
+                <label className="form-field form-field--wide">
+                  <span>Do not open (one path per line)</span>
+                  <textarea rows="2" value={form.excluded_paths} onChange={event => setForm({ ...form, excluded_paths: event.target.value })} placeholder={'/admin\n/reports/*'} />
+                </label>
+              </>}
             </div>
 
-            <div className="chip-section">
+            {!autonomous && <div className="chip-section">
               <span className="chip-section__label">Browsers</span>
               <div className="chip-group">
                 {BROWSER_CHOICES.map(browser => (
@@ -447,26 +517,10 @@ export default function Dashboard({ showOnlyTable = false }) {
                   </button>
                 ))}
               </div>
-            </div>
+            </div>}
 
             <div className="toggle-grid">
-              {[
-                ['mobile_emulation', 'Mobile emulation'],
-                ['security_authorized', 'Security authorized'],
-                ['allow_active_security_probes', 'Active security probes'],
-                ['parallel_browsers', 'Parallel browsers'],
-                ['test_logout', 'Logout validation'],
-                ['test_session_timeout', 'Session timeout'],
-                ['rate_limit_check', 'Rate limiting'],
-                ['file_upload_check', 'File upload checks'],
-                ['test_keyboard_navigation', 'Keyboard navigation'],
-                ['allow_mutations', 'Exploratory Mutations'],
-                ['test_boundary_values', 'Boundary value testing'],
-                ['test_negative_inputs', 'Negative testing'],
-                ['test_button_functionality', 'Button validation'],
-                ['allow_production', 'Allow production'],
-                ['headless', 'Headless mode'],
-              ].map(([key, label]) => (
+              {TOGGLES.filter(([, , both]) => both || !autonomous).map(([key, label]) => (
                 <label key={key} className="toggle-option">
                   <input
                     type="checkbox"
@@ -590,7 +644,7 @@ export default function Dashboard({ showOnlyTable = false }) {
           </div>
 
           <div className="value-row">
-            <div className="big-value">{avgScore || '—'}%</div>
+            <div className="big-value">{avgScore !== null ? `${avgScore}%` : '—'}</div>
             <div style={{ fontSize: '0.8rem', textAlign: 'right', opacity: 0.8 }}>
               <strong>Avg score</strong>
               <br />across all runs
@@ -611,6 +665,7 @@ export default function Dashboard({ showOnlyTable = false }) {
 
           <div className="roi-subtext">
             <span>Failed: {failedRuns}</span>
+            <span>Blocked: {blockedRuns}</span>
             <span>Pending: {pendingRuns}</span>
           </div>
 
@@ -673,6 +728,21 @@ export default function Dashboard({ showOnlyTable = false }) {
         </div>
       </div>
 
+      {activeRuns.length > 0 && (
+        <section className="panel" style={{ marginBottom: '1.5rem' }}>
+          <h2>In progress</h2>
+          <ul className="pick-list">
+            {activeRuns.map(run => (
+              <li key={run.run_id}>
+                <button type="button" onClick={() => navigate(`/runs/${run.run_id}`)}>
+                  <strong>{run.url}</strong><span className="text-muted">{run.message}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       <div className="table-section">
         <h2>{showOnlyTable ? 'All Test Runs' : 'Recent Activities'}</h2>
 
@@ -705,6 +775,9 @@ export default function Dashboard({ showOnlyTable = false }) {
                   >
                     <td style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
                       {run.application_name || 'Unnamed Application'}
+                      <span className="badge" style={{ fontSize: '0.7rem', marginLeft: '0.5rem', background: run.workflow_mode === 'autonomous' ? 'rgba(59, 130, 246, 0.15)' : 'rgba(255, 255, 255, 0.05)', color: run.workflow_mode === 'autonomous' ? '#60a5fa' : 'var(--text-muted)' }}>
+                        {run.workflow_mode === 'autonomous' ? '⚡ Autonomous' : '🔍 Exploratory'}
+                      </span>
                     </td>
                     <td>
                       <span className={`badge badge-${run.status || 'running'}`}>
@@ -716,7 +789,9 @@ export default function Dashboard({ showOnlyTable = false }) {
                       {run.findings_count ?? 0} findings
                     </td>
                     <td style={{ fontWeight: 700 }}>
-                      {run.accessibility_score ? `${Math.round(run.accessibility_score)}%` : '—'}
+                      {run.accessibility_score !== null && run.accessibility_score !== undefined && typeof run.accessibility_score === 'number'
+                        ? `${Math.round(run.accessibility_score)}%`
+                        : '—'}
                     </td>
                     <td>
                       {run.created_at ? new Date(run.created_at).toLocaleDateString() : '—'}

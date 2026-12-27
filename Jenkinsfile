@@ -85,11 +85,12 @@ pipeline {
         // ── 3. Run QA Agent ───────────────────────────────────────────────────
         stage('Run QA Agent') {
             steps {
-                sh """
+                // In single quotes the shell inserts the parameter, so its text is taken for arguments and not for commands.
+                sh '''
                     .venv/bin/python -m qa_agent run request.json \
                         --output artifacts \
-                        ${params.EXTRA_FLAGS}
-                """
+                        $EXTRA_FLAGS
+                '''
             }
             post {
                 always {

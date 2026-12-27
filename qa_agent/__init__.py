@@ -1,4 +1,4 @@
-"""Autonomous AI Software Testing Agent."""
+"""HINSHO – Autonomous AI Software Testing Platform."""
 
 import importlib
 import sys
@@ -9,11 +9,13 @@ _ALIAS_TARGETS = {
     "agent": "qa_agent.orchestration.agent",
     "api": "qa_agent.testing.api",
     "audits": "qa_agent.testing.audits",
+    "authorization": "qa_agent.testing.authorization",
     "browser": "qa_agent.browsering.browser",
     "chat": "qa_agent.exports.chat",
     "database": "qa_agent.core.database",
     "env": "qa_agent.core.env",
     "functional": "qa_agent.testing.functional",
+    "functional_planner": "qa_agent.logic.functional_planner",
     "history": "qa_agent.exports.history",
     "integrations": "qa_agent.exports.integrations",
     "load": "qa_agent.testing.load",

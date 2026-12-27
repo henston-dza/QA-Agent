@@ -4,26 +4,36 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autonomous-ai-testing-agent"
-version = "0.2.0"
-description = "Safety-first autonomous web testing agent"
+version = "0.3.0"
+description = "HINSHO: Autonomous AI Software Testing Platform"
+license = { text = "MIT" }
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "python-dotenv>=1.2.2"
+]
 
 [project.optional-dependencies]
-browser = ["playwright>=1.45"]
-visual  = ["Pillow>=10.0"]
+browser = ["playwright>=1.61"]
+visual  = ["Pillow>=13.0"]
 server  = ["fastapi>=0.111", "uvicorn>=0.29"]
 db      = ["psycopg2-binary>=2.9"]
-pdf     = ["fpdf2>=2.7"]
+pdf     = ["fpdf2>=2.8.8"]
 perf    = ["psutil>=5.9"]
 load    = ["locust>=2.20"]
 ocr     = ["pytesseract>=0.3"]
+test    = ["pytest>=9.0.3", "httpx2>=2.12"]  # httpx2: the test client of current Starlette versions
 full    = [
-    "playwright>=1.45",
-    "Pillow>=10.0",
+    "playwright>=1.61",
+    "Pillow>=13.0",
     "fastapi>=0.111",
     "uvicorn>=0.29",
-    "fpdf2>=2.7",
+    "fpdf2>=2.8.8",
     "psutil>=5.9",
 ]
 
@@ -32,3 +42,7 @@ qa-agent = "qa_agent.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["qa_agent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["scratch", "frontend", "node_modules", "artifacts", ".agents"]

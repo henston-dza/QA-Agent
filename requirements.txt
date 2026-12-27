@@ -1,21 +1,23 @@
-# Core dependencies for Autonomous AI Testing Agent
+# Core dependencies of HINSHO
 # Python >= 3.11 required
 
-# Browser automation
-playwright>=1.45
+# Browser automation. Older versions lack functions that the network guard needs, such as routing of WebSockets (1.48)
+# and the address of the server that answered (1.61).
+playwright>=1.61
 
-# Image processing and visual testing
-Pillow>=10.0
+# Image processing and visual testing. Versions before 13.0 have known security defects.
+Pillow>=13.0
 
 # Web server
 fastapi>=0.111
 uvicorn>=0.29
+python-dotenv>=1.2.2
 
 # Database support
 psycopg2-binary>=2.9
 
-# PDF generation
-fpdf2>=2.7
+# PDF generation. Versions before 2.8.8 have known security defects, and before 2.7.7 only a plain text PDF could be written.
+fpdf2>=2.8.8
 
 # Performance monitoring
 psutil>=5.9

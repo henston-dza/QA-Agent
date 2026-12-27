@@ -6,4 +6,4 @@ from qa_agent.models import RunRequest
 def test_public_imports_still_resolve() -> None:
     assert AutonomousTestingAgent is not None
     assert BrowserUnavailable is not None
-    assert RunRequest(url="https://example.test").url == "https://example.test"
+    assert RunRequest(url="https://qa.target.test").url == "https://qa.target.test"

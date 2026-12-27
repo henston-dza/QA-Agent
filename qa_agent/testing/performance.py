@@ -71,6 +71,8 @@ def performance_findings(snapshots: list[PageSnapshot], request: RunRequest) -> 
     """Generate additional performance findings from extended per-page metrics."""
     findings: list[Finding] = []
     for page in snapshots:
+        if page.status and page.status >= 400:
+            continue
         m = page.metrics
         url = page.url
 

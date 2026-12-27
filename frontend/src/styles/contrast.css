@@ -1,0 +1,75 @@
+/* The high-contrast mode of the system ("forced colours"). It replaces all colours and drops backgrounds
+   and shadows, so whatever this design says with a background has to be said in another way. */
+@media (forced-colors: active) {
+  /* Marks whose colour carries a meaning keep it. A word always stands next to them. */
+  .legend i,
+  .readout-row i,
+  .bar-track i,
+  .segments i,
+  .pillar,
+  .meter-track,
+  .meter-fill,
+  .severity-bars i,
+  .state-dot,
+  .live-dot,
+  .step-track i,
+  .flow-mark,
+  .lifecycle-bar,
+  .lifecycle-bar i,
+  .active-run-bar,
+  .active-run-bar i,
+  .switch-track {
+    forced-color-adjust: none;
+  }
+
+  /* What is chosen gets the colour the system uses for a selection. */
+  .segmented label.is-active,
+  .chip[aria-pressed='true'],
+  .nav-item.active,
+  .palette-entry[aria-selected='true'],
+  .menu-list button:focus-visible,
+  .explorer-list button[aria-pressed='true'] {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+
+  .segmented label.is-active,
+  .segmented label.is-active *,
+  .chip[aria-pressed='true'],
+  .chip[aria-pressed='true'] *,
+  .nav-item.active,
+  .nav-item.active *,
+  .palette-entry[aria-selected='true'],
+  .palette-entry[aria-selected='true'] *,
+  .menu-list button:focus-visible,
+  .menu-list button:focus-visible *,
+  .explorer-list button[aria-pressed='true'],
+  .explorer-list button[aria-pressed='true'] * {
+    color: HighlightText;
+  }
+
+  .tab,
+  .bottombar a {
+    border-color: Canvas;
+  }
+
+  .tab[aria-selected='true'] {
+    border-color: Highlight;
+  }
+
+  .bottombar a.active {
+    outline: 2px solid Highlight;
+    outline-offset: -4px;
+  }
+
+  .mode-card.is-active,
+  .map-node[aria-pressed='true'] {
+    border-color: Highlight;
+    outline: 2px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .message-person p {
+    border: 1px solid CanvasText;
+  }
+}

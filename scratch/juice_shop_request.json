@@ -1,0 +1,18 @@
+{
+  "url": "http://localhost:3001/#/",
+  "application_name": "OWASP Juice Shop",
+  "description": "Authorized local Juice Shop QA security and functional evaluation.",
+  "environment": "QA",
+  "max_pages": 5,
+  "max_depth": 2,
+  "browser_names": ["chromium"],
+  "mobile_emulation": false,
+  "security_authorized": true,
+  "allow_active_security_probes": true,
+  "csrf_check": true,
+  "test_keyboard_navigation": true,
+  "test_negative_inputs": true,
+  "test_button_functionality": true,
+  "allow_mutations": false,
+  "headless": true
+}

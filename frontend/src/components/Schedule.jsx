@@ -4,7 +4,7 @@ export default function Schedule() {
   const [schedules, setSchedules] = useState([])
   const [name, setName] = useState('Nightly QA')
   const [minutes, setMinutes] = useState(1440)
-  const [request, setRequest] = useState('{\n  "url": "https://example.test",\n  "environment": "QA"\n}')
+  const [request, setRequest] = useState('{\n  "url": "",\n  "application_name": "Scheduled QA Run",\n  "environment": "QA"\n}')
   const [message, setMessage] = useState('')
   const load = async () => {
     try { const response = await fetch('/api/schedules'); setSchedules(await response.json()) }

@@ -2,27 +2,66 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import Request
 
 from qa_agent.core.models import Evidence, Finding, PageSnapshot, RunRequest, Severity
+from qa_agent.logic.element_semantics import is_prohibited_url, prohibited_operation
+from qa_agent.logic.guarded_http import RefusedAddress, guarded_urlopen as urlopen
+from qa_agent.logic.safety import changes_permitted_at, is_excluded_path, leads_to_this_computer, resolve_url, same_origin, validate_network_target_safety
 
 
-def discover_api_urls(pages: list[PageSnapshot]) -> list[str]:
-    return sorted({url for page in pages for url in page.api_urls if url.startswith(("http://", "https://"))})
+_PUBLIC_ENDPOINT_PATTERNS = [
+    r"/assets/", r"/i18n/", r"\.json$", r"/languages", r"/products",
+    r"/categories", r"/challenges", r"/public/", r"/version", r"/health",
+    r"/about", r"/config", r"/status", r"/favicon", r"/manifest",
+    r"/swagger", r"/api-docs", r"/openapi", r"/docs",
+]
+
+_PROTECTED_ENDPOINT_PATTERNS = [
+    r"/admin", r"/user[s]?", r"/profile", r"/account", r"/basket",
+    r"/orders", r"/wallet", r"/card", r"/settings", r"/payment",
+    r"/internal", r"/private", r"/dashboard", r"/auth/me",
+]
+
+
+def is_expected_public_endpoint(url: str) -> bool:
+    from urllib.parse import urlparse
+    import re
+    path = urlparse(url).path.lower()
+    return any(re.search(pat, path) for pat in _PUBLIC_ENDPOINT_PATTERNS)
+
+
+def is_protected_endpoint(url: str) -> bool:
+    from urllib.parse import urlparse
+    import re
+    path = urlparse(url).path.lower()
+    return any(re.search(pat, path) for pat in _PROTECTED_ENDPOINT_PATTERNS)
+
+
+def discover_api_urls(pages: list[PageSnapshot], target_url: str | None = None) -> list[str]:
+    urls = {url for page in pages for url in page.api_urls if url.startswith(("http://", "https://"))}
+    if target_url:
+        urls = {u for u in urls if same_origin(u, target_url)}
+    return sorted(urls)
 
 
 def api_smoke_test(request: RunRequest, pages: list[PageSnapshot]) -> list[Finding]:
     """Contract checks on discovered same-origin APIs + auth probes + invalid payload probes."""
-    endpoints: list[dict] = []
-
-    for url in discover_api_urls(pages):
-        endpoints.append({"url": url, "method": "GET", "schema": None})
+    findings: list[Finding] = []
+    target_base = request.api_base_url or request.url
+    local = leads_to_this_computer(target_base, request.run_id)
+    # "chosen": the tester entered this server, so it may get the configured headers and writing requests.
+    endpoints = [{"url": url, "method": "GET", "schema": None, "chosen": True, "local": local} for url in discover_api_urls(pages, target_base)]
 
     if request.api_documentation_url:
-        endpoints.extend(_parse_openapi_spec(request.api_documentation_url, request.api_base_url or request.url))
+        described, notes = _described_endpoints(request)
+        endpoints.extend(described)
+        findings.extend(notes)
+    endpoints = [ep for ep in endpoints if not is_prohibited_url(ep["url"]) and not is_excluded_path(ep["url"], request.excluded_paths)]
 
     # De-duplicate
     seen: set[tuple[str, str]] = set()
@@ -33,11 +72,11 @@ def api_smoke_test(request: RunRequest, pages: list[PageSnapshot]) -> list[Findi
             seen.add(key)
             unique.append(ep)
 
-    findings: list[Finding] = []
     for ep in unique[:30]:
-        url, method, schema = ep["url"], ep["method"], ep["schema"]
-        if method != "GET" and not request.allow_api_mutations:
+        url, method, schema, local = ep["url"], ep["method"], ep["schema"], ep["local"]
+        if method != "GET" and not (request.allow_api_mutations and ep["chosen"] and changes_permitted_at(url)):
             continue
+        own_headers = request.api_headers if ep["chosen"] else {}
 
         # ------------------------------------------------------------------
         # Authenticated request
@@ -50,11 +89,11 @@ def api_smoke_test(request: RunRequest, pages: list[PageSnapshot]) -> list[Findi
         try:
             req = Request(
                 url, data=req_data,
-                headers=_headers(request.api_headers),
+                headers=_headers(own_headers),
                 method=method,
             )
-            response = urlopen(req, timeout=15)
-            body = response.read(300_000)
+            response = urlopen(req, timeout=15, allow_loopback=local)
+            body = response.read()
             status = response.status
             content_type = response.headers.get("Content-Type", "")
             latency_ms = (time.perf_counter() - t0) * 1000
@@ -73,7 +112,10 @@ def api_smoke_test(request: RunRequest, pages: list[PageSnapshot]) -> list[Findi
                 try:
                     data = json.loads(body.decode("utf-8"))
                     if schema:
-                        errs = _validate_json_schema(data, schema)
+                        try:
+                            errs = _validate_json_schema(data, schema)
+                        except Exception:  # a contract that cannot be evaluated says nothing about the endpoint
+                            errs = []
                         if errs:
                             findings.append(_api_finding(
                                 "API response schema mismatch", Severity.MEDIUM, url,
@@ -84,7 +126,15 @@ def api_smoke_test(request: RunRequest, pages: list[PageSnapshot]) -> list[Findi
                         "API response is not valid JSON", Severity.MEDIUM, url,
                         f"Response advertised JSON but could not be parsed for {method}.",
                     ))
+        except RefusedAddress as exc:
+            findings.append(_note(
+                "API-REDIRECT-INFO", "API redirects to an address that was not opened", f"{method} {url}: {exc.reason}",
+                "Check that this redirect is intended. If the destination belongs to the test, enter it as API base address.",
+            ))
+            continue
         except Exception as exc:
+            if isinstance(exc, HTTPError) and exc.code in (401, 403) and not own_headers:
+                continue  # refusing a request without credentials is what it should do
             findings.append(_api_finding(
                 "API endpoint is unavailable", Severity.HIGH, url,
                 f"{method} request failed: {str(exc)[:500]}",
@@ -95,19 +145,49 @@ def api_smoke_test(request: RunRequest, pages: list[PageSnapshot]) -> list[Findi
         # Auth probe — unauthenticated GET (no cookies / auth headers)
         # ------------------------------------------------------------------
         if method == "GET" and request.security_authorized:
-            try:
-                unauth_req = Request(url, headers={"Accept": "application/json"}, method="GET")
-                unauth_resp = urlopen(unauth_req, timeout=10)
-                if unauth_resp.status == 200:
-                    findings.append(_api_finding(
-                        "API endpoint accessible without authentication", Severity.HIGH, url,
-                        "An unauthenticated GET request returned HTTP 200. "
-                        "If this endpoint requires auth, authentication enforcement is missing.",
-                    ))
-            except (HTTPError, URLError):
-                pass  # 401/403/network error = auth is enforced
-            except Exception:
+            if is_expected_public_endpoint(url):
+                # Public endpoints return 200 by design; not a vulnerability
                 pass
+            else:
+                try:
+                    unauth_req = Request(url, headers={"Accept": "application/json"}, method="GET")
+                    unauth_resp = urlopen(unauth_req, timeout=10, allow_loopback=local, same_origin_only=True)
+                    if unauth_resp.status == 200:
+                        body_preview = unauth_resp.read(50_000).decode("utf-8", errors="ignore")
+                        has_sensitive_data = any(
+                            k in body_preview.lower()
+                            for k in ["\"password\"", "\"secret\"", "\"private_key\"", "\"creditcard\""]
+                        )
+                        is_prot = is_protected_endpoint(url)
+                        if has_sensitive_data:
+                            findings.append(_api_finding(
+                                "API endpoint exposes sensitive data without authentication",
+                                Severity.CRITICAL, url,
+                                f"Unauthenticated GET to {url} returned HTTP 200 with sensitive data fields in the response body.",
+                            ))
+                        elif is_prot:
+                            if request.api_headers:
+                                findings.append(_api_finding(
+                                    "Protected API endpoint accessible without authentication",
+                                    Severity.HIGH, url,
+                                    f"Unauthenticated GET to protected endpoint {url} returned HTTP 200 without requiring credentials.",
+                                ))
+                            else:
+                                findings.append(_api_finding(
+                                    "Potentially protected API endpoint accessible without authentication",
+                                    Severity.MEDIUM, url,
+                                    f"Unauthenticated GET to {url} returned HTTP 200. Review endpoint access policies.",
+                                ))
+                        else:
+                            findings.append(_api_finding(
+                                "API endpoint accessible without authentication (review required)",
+                                Severity.INFORMATIONAL, url,
+                                f"Unauthenticated GET returned HTTP 200. Verify whether {url} is intended to be public.",
+                            ))
+                except (HTTPError, URLError):
+                    pass  # 401/403/network error = auth is enforced
+                except Exception:
+                    pass
 
         # ------------------------------------------------------------------
         # Invalid payload probe — POST with malformed JSON
@@ -117,10 +197,10 @@ def api_smoke_test(request: RunRequest, pages: list[PageSnapshot]) -> list[Findi
                 bad_payload = json.dumps({"__invalid__": None, "x" * 500: True}).encode()
                 bad_req = Request(
                     url, data=bad_payload,
-                    headers=_headers(request.api_headers),
+                    headers=_headers(own_headers),
                     method=method,
                 )
-                bad_resp = urlopen(bad_req, timeout=10)
+                bad_resp = urlopen(bad_req, timeout=10, allow_loopback=local)
                 if bad_resp.status >= 500:
                     findings.append(_api_finding(
                         "API returns 5xx on invalid payload", Severity.HIGH, url,
@@ -140,7 +220,7 @@ def api_smoke_test(request: RunRequest, pages: list[PageSnapshot]) -> list[Findi
     # Authorization boundary — compare accessible endpoints across roles
     # ------------------------------------------------------------------
     if request.security_authorized and request.role_accounts:
-        findings.extend(_compare_role_authorization(request, unique[:10]))
+        findings.extend(_compare_role_authorization(request, [ep for ep in unique if ep["chosen"]][:10]))
     elif len(request.user_roles) > 1 and request.security_authorized:
         findings.extend(_authorization_boundary_note(request, unique[:5]))
 
@@ -185,7 +265,7 @@ def _compare_role_authorization(request: RunRequest, endpoints: list[dict]) -> l
         for account in request.role_accounts:
             headers = _headers(account.api_headers)
             try:
-                with urlopen(Request(endpoint["url"], headers=headers, method="GET"), timeout=10) as response:
+                with urlopen(Request(endpoint["url"], headers=headers, method="GET"), timeout=10, allow_loopback=endpoint["local"], same_origin_only=True) as response:
                     statuses[account.role] = response.status
             except HTTPError as exc:
                 statuses[account.role] = exc.code
@@ -205,27 +285,82 @@ def _compare_role_authorization(request: RunRequest, endpoints: list[dict]) -> l
 # OpenAPI spec parser
 # ---------------------------------------------------------------------------
 
-def _parse_openapi_spec(document_url: str, base_url: str) -> list[dict]:
+def _described_endpoints(request: RunRequest) -> tuple[list[dict], list[Finding]]:
+    """The operations of the configured API description, and what the tester should know about it.
+
+    The description is outside content that may name any server. The network rule decides whether that server is
+    asked at all. Configured headers and writing requests go to it only if the tester entered it as well: as website,
+    as API base address, or as the host of the description, provided the description names that host itself.
+    """
+    address = request.api_documentation_url or ""
     try:
-        with urlopen(document_url, timeout=15) as r:
-            spec = json.loads(r.read().decode("utf-8"))
-    except Exception:
-        return []
-    root = spec.get("servers", [{}])[0].get("url", base_url)
+        with urlopen(address, timeout=15, allow_loopback=leads_to_this_computer(address, request.run_id)) as response:
+            description, source = json.loads(response.read()), response.url
+        paths = description["paths"].items()
+    except (OSError, ValueError) as exc:
+        reason = "it is not valid JSON" if isinstance(exc, ValueError) else str(getattr(exc, "reason", "") or exc)
+        return [], [_unread(reason)]
+    except (LookupError, TypeError, AttributeError, RecursionError):
+        return [], [_unread("it does not list any paths the way OpenAPI does")]
+
+    named = _named_server(description)
+    root = request.api_base_url or (resolve_url(source, named) if named else resolve_url(request.url, "/"))
+    entered = [request.url, request.api_base_url or "", address if re.match(r"(?i)https?:", named) else ""]
+    chosen = any(same_origin(root, known) for known in entered)
+    local = leads_to_this_computer(root if chosen else request.url, request.run_id)
+    permitted, why = validate_network_target_safety(root, local)
+    if not permitted:
+        return [], [_note(
+            "API-SERVER-INFO", "The server in the API description was not tested", f"The description names a server that is not opened: {why}.",
+            "Enter the address of the system under test as API base address.",
+        )]
+    root = urlsplit(root)._replace(query="", fragment="").geturl().rstrip("/")
+
     endpoints: list[dict] = []
-    for path, ops in spec.get("paths", {}).items():
-        if not isinstance(ops, dict) or "{" in path:
+    left_out: list[str] = []
+    for path, operations in paths:
+        if not isinstance(operations, dict) or "{" in path:
             continue
-        for method, op in ops.items():
-            if method.lower() not in {"get", "post", "put", "delete", "patch"}:
+        for method, operation in operations.items():
+            method = method.upper()
+            if method not in {"GET", "POST", "PUT", "DELETE", "PATCH"} or not isinstance(operation, dict):
                 continue
-            schema = None
-            responses = op.get("responses", {})
-            success = responses.get("200", {}) or responses.get("201", {}) or responses.get("default", {})
-            if isinstance(success, dict):
-                schema = success.get("content", {}).get("application/json", {}).get("schema")
-            endpoints.append({"url": urljoin(root, path), "method": method.upper(), "schema": schema})
-    return endpoints
+            reason = method != "GET" and prohibited_operation(method, path, f"{operation.get('operationId') or ''} {operation.get('summary') or ''}")
+            if reason:
+                left_out.append(f"{method} {path} ({reason})")
+                continue
+            endpoints.append({"url": f"{root}/{path.lstrip('/')}", "method": method, "schema": _success_schema(operation), "chosen": chosen, "local": local})
+
+    notes = []
+    if not chosen and endpoints:
+        notes.append(_note(
+            "API-SERVER-INFO", "The API description names a server of its own",
+            f"{urlsplit(root).scheme}://{urlsplit(root).netloc} is neither the website nor the API base address. It got reading requests without the configured headers, and nothing was written there.",
+            "Enter it as API base address if it belongs to this test.",
+        ))
+    if left_out and request.allow_api_mutations:
+        notes.append(_note(
+            "API-WRITE-INFO", "Some writing API operations were not called",
+            f"Their effect may be irreversible or reach beyond the test system: {', '.join(left_out[:10])}{f' and {len(left_out) - 10} more' if len(left_out) > 10 else ''}.",
+            "Test these operations by hand on an isolated system.",
+        ))
+    return endpoints, notes
+
+
+def _named_server(description: dict) -> str:
+    try:
+        return str(description["servers"][0]["url"] or "").strip()
+    except (LookupError, TypeError):
+        return ""
+
+
+def _success_schema(operation: dict) -> dict | None:
+    try:
+        responses = operation["responses"]
+        schema = (responses.get("200") or responses.get("201") or responses["default"])["content"]["application/json"]["schema"]
+    except (LookupError, TypeError, AttributeError):
+        return None
+    return schema if isinstance(schema, dict) else None
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +396,18 @@ def _validate_json_schema(data: object, schema: dict) -> list[str]:
         if not isinstance(data, bool):
             errors.append(f"expected boolean, got {type(data).__name__}")
     return errors
+
+
+def _note(finding_id: str, title: str, actual: str, advice: str) -> Finding:
+    return Finding(
+        finding_id, title, Severity.INFORMATIONAL, "P3", "api", ["Read the configured API description"],
+        "The API is tested on the servers the tester entered.", actual,
+        "An API description or a redirect may name any server, so HINSHO does not follow it everywhere.", advice, [], is_bug=False,
+    )
+
+
+def _unread(reason: str) -> Finding:
+    return _note("API-DOC-INFO", "The API description could not be read", f"No operation was taken from it: {reason}.", "Check the address. The description has to be OpenAPI in JSON format.")
 
 
 def _api_finding(title: str, severity: Severity, url: str, actual: str) -> Finding:

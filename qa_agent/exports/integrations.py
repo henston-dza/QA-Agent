@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import json
 import os
-from urllib.request import Request, urlopen
+from html import escape
+from urllib.request import Request
 
+from qa_agent.core.brand import FULL_NAME, PRODUCT_NAME
 from qa_agent.core.models import RunResult
+from qa_agent.logic.guarded_http import guarded_urlopen
 
 
 # ---------------------------------------------------------------------------
@@ -59,7 +62,7 @@ def publish_notifications(result: RunResult) -> list[str]:
 
     # ── Generic webhooks (from RunRequest.notification_webhooks) ───────────────
     payload = {
-        "text": f"QA run {result.run_id} completed with {len(result.findings)} finding(s).",
+        "text": f"{PRODUCT_NAME}: test run {result.run_id} completed with {len(result.findings)} finding(s).",
         "run_id": result.run_id,
         "status": result.status,
         "accessibility_score": result.accessibility_score,
@@ -72,7 +75,7 @@ def publish_notifications(result: RunResult) -> list[str]:
     for webhook in result.request.notification_webhooks:
         try:
             _post_json(webhook, payload)
-            messages.append(f"Sent QA notification to webhook: {webhook.split('?')[0]}")
+            messages.append(f"Sent notification to webhook: {webhook.split('?')[0]}")
         except Exception as exc:
             messages.append(f"Notification webhook failed: {exc}")
 
@@ -110,7 +113,7 @@ def send_slack(webhook_url: str, result: RunResult) -> None:
     blocks = [
         {
             "type": "header",
-            "text": {"type": "plain_text", "text": f"{status_emoji} QA Run: {result.request.application_name}"},
+            "text": {"type": "plain_text", "text": f"{status_emoji} {PRODUCT_NAME} test: {result.request.application_name}"},
         },
         {
             "type": "section",
@@ -118,7 +121,7 @@ def send_slack(webhook_url: str, result: RunResult) -> None:
                 {"type": "mrkdwn", "text": f"*Run ID:*\n`{result.run_id}`"},
                 {"type": "mrkdwn", "text": f"*Status:*\n{result.status}"},
                 {"type": "mrkdwn", "text": f"*Findings:*\n{len(result.findings)} total ({len(crit_high)} critical/high)"},
-                {"type": "mrkdwn", "text": f"*A11y Score:*\n{result.accessibility_score:.0f}/100"},
+                {"type": "mrkdwn", "text": f"*A11y Score:*\n{_accessibility(result)}"},
                 {"type": "mrkdwn", "text": f"*Pages:*\n{len(result.pages)}"},
                 {"type": "mrkdwn", "text": f"*Environment:*\n{result.request.environment}"},
             ],
@@ -155,13 +158,13 @@ def send_teams(webhook_url: str, result: RunResult) -> None:
         {"title": "Pages Explored", "value": str(len(result.pages))},
         {"title": "Total Findings", "value": str(len(result.findings))},
         {"title": "Critical / High", "value": str(len(crit_high))},
-        {"title": "A11y Score", "value": f"{result.accessibility_score:.0f}/100"},
+        {"title": "A11y Score", "value": _accessibility(result)},
     ]
 
     body: list[dict] = [
         {
             "type": "TextBlock",
-            "text": f"{status_icon} QA Run: {result.request.application_name}",
+            "text": f"{status_icon} {PRODUCT_NAME} test: {result.request.application_name}",
             "weight": "Bolder",
             "size": "Large",
         },
@@ -210,41 +213,18 @@ def send_email(
     to_addresses: list[str],
     result: RunResult,
 ) -> None:
-    """Send an HTML QA summary email via SMTP (TLS)."""
+    """Send an HTML summary of a run via SMTP (TLS)."""
     import smtplib
     from email.mime.multipart import MIMEMultipart
     from email.mime.text import MIMEText
 
     crit_high = [f for f in result.findings if f.severity.value in {"Critical", "High"}]
     subject = (
-        f"[QA] {'⚠ Issues Found' if crit_high else '✓ Passed'} — "
+        f"[{PRODUCT_NAME}] {'⚠ Issues Found' if crit_high else '✓ Passed' if result.status == 'completed' else result.status.capitalize()} — "
         f"{result.request.application_name} ({result.run_id})"
     )
 
-    rows = "".join(
-        f"<tr><td>{f.id}</td><td style='color:{'red' if f.severity.value in {'Critical','High'} else 'orange'}'>"
-        f"{f.severity.value}</td><td>{f.module}</td><td>{f.title}</td></tr>"
-        for f in result.findings[:30]
-    ) or "<tr><td colspan='4'>No findings.</td></tr>"
-
-    html = f"""
-    <html><body style='font-family:sans-serif'>
-    <h2>QA Run Report: {result.request.application_name}</h2>
-    <table border='0' cellpadding='4'>
-      <tr><td><b>Run ID</b></td><td><code>{result.run_id}</code></td></tr>
-      <tr><td><b>Status</b></td><td>{result.status}</td></tr>
-      <tr><td><b>Environment</b></td><td>{result.request.environment}</td></tr>
-      <tr><td><b>Pages</b></td><td>{len(result.pages)}</td></tr>
-      <tr><td><b>Findings</b></td><td>{len(result.findings)} ({len(crit_high)} critical/high)</td></tr>
-      <tr><td><b>A11y Score</b></td><td>{result.accessibility_score:.0f}/100</td></tr>
-    </table>
-    <h3>Findings</h3>
-    <table border='1' cellpadding='6' cellspacing='0'>
-      <thead><tr><th>ID</th><th>Severity</th><th>Module</th><th>Title</th></tr></thead>
-      <tbody>{rows}</tbody>
-    </table>
-    </body></html>
-    """
+    html = _email_body(result, len(crit_high))
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
@@ -263,6 +243,40 @@ def send_email(
         server.sendmail(smtp_user, to_addresses_clean, msg.as_string())
 
 
+def _email_body(result: RunResult, serious: int) -> str:
+    """Titles and names come from the tested website, so everything is escaped. Mail programs need inline styles."""
+    cell, head = "padding:7px 14px 7px 0;border-bottom:1px solid #dfe3e4;text-align:left;vertical-align:top", "color:#5f6872;font-weight:normal"
+    facts = (
+        ("Run ID", result.run_id), ("Status", result.status), ("Environment", result.request.environment), ("Pages", len(result.pages)),
+        ("Findings", f"{len(result.findings)} ({serious} critical/high)"), ("A11y Score", _accessibility(result)),
+    )
+    tone = {"Critical": "#b32626", "High": "#963e10", "Medium": "#7f560a"}
+    rows = "".join(
+        f"<tr><td style='{cell}'>{escape(f.id)}</td><td style='{cell};color:{tone.get(f.severity.value, '#5f6872')}'><b>{f.severity.value}</b></td>"
+        f"<td style='{cell}'>{escape(f.module)}</td><td style='{cell}'>{escape(f.title)}</td></tr>"
+        for f in result.findings[:30]
+    ) or f"<tr><td colspan='4' style='{cell}'>No findings.</td></tr>"
+    return f"""
+    <html><body style='margin:0;padding:28px;background:#ffffff;color:#14171a;font:14px/1.5 Segoe UI,Arial,sans-serif'>
+    <p style='margin:0 0 20px;padding-bottom:14px;border-bottom:1px solid #dfe3e4;font-size:17px;letter-spacing:2px'><b>{PRODUCT_NAME}</b></p>
+    <h2 style='margin:0 0 10px;font-size:22px'>Test report: {escape(result.request.application_name)}</h2>
+    <table cellpadding='0' cellspacing='0'>
+      {"".join(f"<tr><td style='padding:3px 18px 3px 0;color:#5f6872'>{name}</td><td>{escape(str(value))}</td></tr>" for name, value in facts)}
+    </table>
+    <h3 style='margin:26px 0 6px;font-size:16px'>Findings</h3>
+    <table cellpadding='0' cellspacing='0' width='100%'>
+      <thead><tr>{"".join(f"<th style='{cell};{head}'>{name}</th>" for name in ("ID", "Severity", "Module", "Title"))}</tr></thead>
+      <tbody>{rows}</tbody>
+    </table>
+    <p style='margin:26px 0 0;color:#5f6872;font-size:12px'>{FULL_NAME}</p>
+    </body></html>
+    """
+
+
+def _accessibility(result: RunResult) -> str:
+    return f"{result.accessibility_score:.0f}/100" if result.accessibility_score is not None else "N/A"
+
+
 # ---------------------------------------------------------------------------
 # Internal: low-level JSON POST
 # ---------------------------------------------------------------------------
@@ -274,6 +288,6 @@ def _post_json(url: str, payload: dict) -> None:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urlopen(request, timeout=15) as response:
+    with guarded_urlopen(request, timeout=15) as response:
         if response.status >= 300:
             raise RuntimeError(f"HTTP {response.status}")

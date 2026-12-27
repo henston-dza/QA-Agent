@@ -3,31 +3,43 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from urllib.parse import urlparse
 
 from qa_agent.core.models import RunResult
 
 
+_MAX_REPORTS_READ = 100
+
+
+def _same_target(result: RunResult, previous: dict) -> bool:
+    """Only runs of the same website in the same mode can be compared; another site has other findings."""
+    url = str((previous.get("request") or {}).get("url") or "")
+    return urlparse(url).netloc.lower() == urlparse(result.request.url).netloc.lower() and (previous.get("workflow_mode") or "exploratory") == result.workflow_mode
+
+
 def compare_with_previous(result: RunResult) -> dict[str, str]:
-    """Compare with the most recent prior run in the same output directory."""
+    """Compare with the most recent prior run of the same website in the same output directory."""
     root = Path(result.output_dir)
     prior = sorted(
         (p for p in root.glob("*/report.json") if p.parent.name != result.run_id),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    if not prior:
-        return {"status": "no prior run"}
-    try:
-        previous = json.loads(prior[0].read_text(encoding="utf-8"))
-        old = {item["title"] for item in previous.get("findings", [])}
-        new = {finding.title for finding in result.findings}
-        return {
-            "previous_run": prior[0].parent.name,
-            "new_findings": str(len(new - old)),
-            "resolved_findings": str(len(old - new)),
-        }
-    except Exception:
-        return {"status": "previous run could not be compared"}
+    for report in prior[:_MAX_REPORTS_READ]:
+        try:
+            previous = json.loads(report.read_text(encoding="utf-8"))
+            if not _same_target(result, previous):
+                continue
+            old = {item["title"] for item in previous.get("findings", [])}
+            new = {finding.title for finding in result.findings}
+            return {
+                "previous_run": report.parent.name,
+                "new_findings": str(len(new - old)),
+                "resolved_findings": str(len(old - new)),
+            }
+        except Exception:
+            return {"status": "previous run could not be compared"}
+    return {"status": "no prior run"}
 
 
 # ---------------------------------------------------------------------------

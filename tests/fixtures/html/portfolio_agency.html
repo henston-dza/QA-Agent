@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Aura Creative Studio | Design & Architecture Portfolio</title>
+</head>
+<body>
+    <header class="site-header">
+        <a href="/" class="brand">AURA STUDIO</a>
+        <nav role="navigation">
+            <a href="#work">Featured Work</a>
+            <a href="#services">Capabilities</a>
+            <a href="#about">Studio Profile</a>
+            <a href="#contact">Start a Project</a>
+        </nav>
+    </header>
+
+    <main>
+        <section id="hero">
+            <h1>We craft evocative spatial designs and digital identities for global visionaries.</h1>
+        </section>
+
+        <section id="work" class="portfolio-showcase">
+            <h2>Selected Works (2024–2026)</h2>
+            <div class="gallery" role="region" aria-label="Project Gallery">
+                <figure class="project-item">
+                    <img src="/assets/project-nordic-pavilion.jpg" alt="Minimalist timber pavilion in Oslo fjord" />
+                    <figcaption>
+                        <h3>Nordic Cultural Pavilion</h3>
+                        <p>Architecture / Spatial Strategy — Oslo, Norway</p>
+                        <a href="/work/nordic-pavilion">View Case Study</a>
+                    </figcaption>
+                </figure>
+                <figure class="project-item">
+                    <img src="/assets/project-kinetic-identity.jpg" alt="Generative visual identity for sound studio" />
+                    <figcaption>
+                        <h3>Resonance Audio Identity</h3>
+                        <p>Brand System / Typography — Berlin, Germany</p>
+                        <a href="/work/resonance">View Case Study</a>
+                    </figcaption>
+                </figure>
+                <figure class="project-item">
+                    <img src="/assets/project-monolith-gallery.jpg" alt="Cast concrete gallery interior with skylight illumination" />
+                    <figcaption>
+                        <h3>The Monolith Gallery</h3>
+                        <p>Exhibition Architecture — Kyoto, Japan</p>
+                        <a href="/work/monolith-gallery">View Case Study</a>
+                    </figcaption>
+                </figure>
+                <figure class="project-item">
+                    <img src="/assets/project-editorial-archive.jpg" alt="Fine art hardcover monograph layout" />
+                    <figcaption>
+                        <h3>Vessel Monograph</h3>
+                        <p>Editorial / Print Craft — Zurich, Switzerland</p>
+                        <a href="/work/vessel-monograph">View Case Study</a>
+                    </figcaption>
+                </figure>
+            </div>
+        </section>
+
+        <section id="contact" class="inquiry-section">
+            <h2>Collaborate With Us</h2>
+            <p>Tell us about your architectural or visual challenge.</p>
+            <form id="inquiry-form" action="/api/inquiries" method="post">
+                <div class="form-group">
+                    <label for="client-name">Your Name</label>
+                    <input type="text" id="client-name" name="name" required placeholder="Jane Doe" />
+                </div>
+                <div class="form-group">
+                    <label for="client-email">Email Address</label>
+                    <input type="email" id="client-email" name="email" required placeholder="jane@example.com" />
+                </div>
+                <div class="form-group">
+                    <label for="project-scope">Project Category</label>
+                    <select id="project-scope" name="scope">
+                        <option value="architecture">Architectural Concept</option>
+                        <option value="brand">Brand Identity</option>
+                        <option value="digital">Digital Experience</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="project-notes">Brief Overview</label>
+                    <textarea id="project-notes" name="notes" rows="4" placeholder="Timeline, location, or goals..."></textarea>
+                </div>
+                <button type="submit" class="btn-submit">Submit Inquiry</button>
+            </form>
+        </section>
+    </main>
+
+    <footer>
+        <p>Aura Studio Inc. | Zurich • Oslo • Tokyo</p>
+        <p>Follow our journal on <a href="https://instagram.com/aurastudio" target="_blank">Instagram</a></p>
+    </footer>
+</body>
+</html>
+

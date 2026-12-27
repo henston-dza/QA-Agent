@@ -5,8 +5,20 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from urllib.error import URLError
 
 from qa_agent.core.models import Evidence, Finding, RunRequest, Severity
+from qa_agent.logic.guarded_http import guarded_urlopen
+from qa_agent.logic.safety import leads_to_this_computer
+
+
+def _start_page(request: RunRequest) -> str:
+    """Where the start page really is. The tools do not follow redirects, which may lead to the sign-in page of another company."""
+    try:
+        with guarded_urlopen(request.url, allow_loopback=leads_to_this_computer(request.url, request.run_id), same_origin_only=True) as response:
+            return response.url
+    except URLError:
+        return request.url
 
 
 def run_k6_smoke(request: RunRequest, output_dir: Path) -> tuple[list[Finding], list[str]]:
@@ -26,11 +38,11 @@ def run_k6_smoke(request: RunRequest, output_dir: Path) -> tuple[list[Finding], 
         "import http from 'k6/http'; import { check } from 'k6';"
         " export const options = { vus: __VUS__, duration: '__DUR__s',"
         " thresholds: { http_req_failed: ['rate<0.01'], http_req_duration: ['p(95)<2000'] } };"
-        " export default function () { const r = http.get('__URL__');"
+        " export default function () { const r = http.get(__URL__, { redirects: 0 });"
         " check(r, { 'status is below 400': x => x.status < 400 }); }"
-        .replace("__VUS__", str(request.load_virtual_users))
-        .replace("__DUR__", str(request.load_duration_seconds))
-        .replace("__URL__", request.url),
+        .replace("__VUS__", f"{request.load_virtual_users:d}")  # numbers only: k6 carries out what this file says
+        .replace("__DUR__", f"{request.load_duration_seconds:d}")
+        .replace("__URL__", json.dumps(_start_page(request))),
         encoding="utf-8",
     )
     completed = subprocess.run(
@@ -70,7 +82,7 @@ def run_locust_smoke(request: RunRequest, output_dir: Path) -> tuple[list[Findin
         f"    host = {request.url!r}\n\n"
         f"    @task\n"
         f"    def index(self):\n"
-        f"        self.client.get('/')\n",
+        f"        self.client.get({_start_page(request)!r}, allow_redirects=False)\n",
         encoding="utf-8",
     )
     completed = subprocess.run(

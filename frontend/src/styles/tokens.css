@@ -1,0 +1,154 @@
+/* HINSHO design tokens. Components use these names only, never raw colours or pixel values for type. */
+
+:root {
+  --font-ui: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'Segoe UI Mono', Consolas, 'Liberation Mono', monospace;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+  --text-md: 0.875rem;
+  --text-lg: 1rem;
+  --text-xl: 1.125rem;
+  --text-2xl: 1.5rem;
+  --text-3xl: 2.125rem;
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-strong: 600;
+  --leading-tight: 1.2;
+  --leading: 1.5;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 32px;
+  --space-8: 40px;
+  --space-9: 56px;
+
+  --radius-xs: 3px;
+  --radius-sm: 5px;
+  --radius-md: 7px;
+  --radius-lg: 11px;
+  --radius-xl: 14px;
+
+  --control-sm: 28px;
+  --control-md: 34px;
+  --control-lg: 42px;
+
+  --sidebar: 236px;
+  --sidebar-rail: 64px;
+  --topbar: 56px;
+  --content: 1360px;
+  --gutter: clamp(16px, 2.6vw, 36px);
+
+  --fast: 120ms;
+  --normal: 180ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+:root,
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --canvas: #0a0b0d;
+  --chrome: #0e1012;
+  --surface: #121417;
+  --surface-2: #181b1f;
+  --surface-3: #20242a;
+  --overlay: #16191d;
+  --scrim: rgba(4, 5, 6, 0.68);
+
+  --line: #22262b;
+  --line-strong: #31373f;
+  --field: #0a0b0d;
+  --field-line: #626b76;
+
+  --ink: #f1f2ef;
+  --ink-2: #b2b8bf;
+  --ink-3: #8b939c;
+
+  --accent: #5fd0d8;
+  --accent-hover: #7bdae1;
+  --on-accent: #04181b;
+  --accent-mark: #2ba7b2;
+  --accent-wash: rgba(95, 208, 216, 0.1);
+  --accent-line: rgba(95, 208, 216, 0.34);
+
+  /* Marks: bars, dots, icons. Checked for colour-blind safety and 3:1 against every surface. */
+  --pass: #42b079;
+  --warn: #cd8817;
+  --fail: #d9413f;
+  --serious: #dd6f35;
+  --slate: #6c747e;
+  /* Text in a status colour: at least 4.5:1 on every surface. */
+  --pass-ink: #5cc78d;
+  --warn-ink: #e0a63f;
+  --fail-ink: #f2857f;
+  --pass-wash: rgba(66, 176, 121, 0.12);
+  --warn-wash: rgba(205, 136, 23, 0.13);
+  --fail-wash: rgba(217, 65, 63, 0.13);
+  --slate-wash: rgba(139, 147, 156, 0.12);
+  /* What stands on a surface filled with a status colour. The same in both themes. */
+  --on-warn: #0a0b0d;
+  --on-fail: #ffffff;
+
+  --shadow-1: inset 0 1px 0 rgba(255, 255, 255, 0.025);
+  --shadow-2: 0 10px 30px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.4);
+  --shadow-3: 0 24px 70px rgba(0, 0, 0, 0.62), 0 4px 14px rgba(0, 0, 0, 0.45);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --canvas: #f4f5f5;
+  --chrome: #fafafa;
+  --surface: #ffffff;
+  --surface-2: #f0f2f2;
+  --surface-3: #eceeee;
+  --overlay: #ffffff;
+  --scrim: rgba(20, 23, 26, 0.42);
+
+  --line: #dfe3e4;
+  --line-strong: #c6cccf;
+  --field: #ffffff;
+  --field-line: #7e8791;
+
+  --ink: #14171a;
+  --ink-2: #4b535c;
+  --ink-3: #5f6872;
+
+  --accent: #0a6c7b;
+  --accent-hover: #085a67;
+  --on-accent: #ffffff;
+  --accent-mark: #0e8596;
+  --accent-wash: rgba(10, 108, 123, 0.08);
+  --accent-line: rgba(10, 108, 123, 0.32);
+
+  --pass: #0a7a45;
+  --warn: #b47e0e;
+  --fail: #c5302f;
+  --serious: #b9521b;
+  --slate: #7c858f;
+  --pass-ink: #056b36;
+  --warn-ink: #7f560a;
+  --fail-ink: #b32626;
+  --pass-wash: rgba(10, 122, 69, 0.09);
+  --warn-wash: rgba(180, 126, 14, 0.12);
+  --fail-wash: rgba(197, 48, 47, 0.08);
+  --slate-wash: rgba(95, 104, 114, 0.08);
+
+  --shadow-1: 0 1px 2px rgba(20, 23, 26, 0.05);
+  --shadow-2: 0 10px 28px rgba(20, 23, 26, 0.14), 0 2px 5px rgba(20, 23, 26, 0.08);
+  --shadow-3: 0 24px 64px rgba(20, 23, 26, 0.22), 0 4px 12px rgba(20, 23, 26, 0.1);
+}
+
+/* Fingers need larger targets than a mouse. */
+@media (pointer: coarse) {
+  :root {
+    --control-sm: 36px;
+    --control-md: 42px;
+    --control-lg: 46px;
+  }
+}

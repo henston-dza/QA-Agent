@@ -1,0 +1,47 @@
+services:
+  qa-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: autonomous-qa-agent:local
+    container_name: ${QA_CONTAINER_NAME:-autonomous-qa-agent}
+    restart: unless-stopped
+    init: true
+    # A running test finishes its current action and stores what it has found. Docker's own limit can be too short for that.
+    stop_grace_period: 30s
+    shm_size: "1gb"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${QA_PORT:-8080}:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      QA_AGENT_DB_URL: ${QA_AGENT_DB_URL:-sqlite:////app/data/qa_agent_runs.sqlite}
+      QA_OUTPUT_DIR: ${QA_OUTPUT_DIR:-/app/artifacts}
+      QA_FRONTEND_DIST: /app/frontend/dist
+      QA_AGENT_HEADLESS: ${QA_AGENT_HEADLESS:-true}
+      QA_MAX_CONCURRENT_RUNS: ${QA_MAX_CONCURRENT_RUNS:-2}
+      QA_CORS_ORIGINS: ${QA_CORS_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
+      QA_ALLOWED_HOST_TARGETS: ${QA_ALLOWED_HOST_TARGETS:-}
+      QA_MUTATION_TARGETS: ${QA_MUTATION_TARGETS:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - qa_agent_data:/app/data
+      - qa_agent_artifacts:/app/artifacts
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+volumes:
+  qa_agent_data:
+    driver: local
+  qa_agent_artifacts:
+    driver: local

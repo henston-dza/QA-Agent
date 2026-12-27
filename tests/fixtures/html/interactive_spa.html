@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Nexus Cloud Control Plane | Observability Console</title>
+</head>
+<body>
+    <!-- Single-Page Application Mount Root -->
+    <div id="root" data-reactroot="">
+        <aside class="app-sidebar" role="navigation">
+            <div class="sidebar-brand">NEXUS CONTROL</div>
+            <nav class="spa-nav">
+                <a href="#/dashboard" class="router-link active">Dashboard</a>
+                <a href="#/clusters" class="router-link">Kubernetes Clusters</a>
+                <a href="#/telemetry" class="router-link">Live Telemetry</a>
+                <a href="#/alerts" class="router-link">Alert Rules</a>
+                <a href="#/settings" class="router-link">Tenant Settings</a>
+            </nav>
+            <div class="user-session-card">
+                <span class="user-avatar">JD</span>
+                <span class="user-name">devops-admin@enterprise.internal</span>
+                <button type="button" id="btn-logout" class="btn-link">Sign Out</button>
+            </div>
+        </aside>
+
+        <main class="spa-viewport" role="main">
+            <header class="view-header">
+                <h2>Production Cluster Telemetry</h2>
+                <div class="header-actions">
+                    <button type="button" id="btn-refresh" class="btn">Refresh Data</button>
+                    <button type="button" id="btn-create-deployment" class="btn btn-primary" aria-haspopup="dialog">Deploy Service</button>
+                </div>
+            </header>
+
+            <section class="metrics-grid">
+                <div class="card metric-card">
+                    <div class="metric-title">Ingress Throughput</div>
+                    <div class="metric-value">4.28 GB/s</div>
+                </div>
+                <div class="card metric-card">
+                    <div class="metric-title">P99 Latency</div>
+                    <div class="metric-value">14.2 ms</div>
+                </div>
+                <div class="card metric-card">
+                    <div class="metric-title">Pod Availability</div>
+                    <div class="metric-value">99.98%</div>
+                </div>
+            </section>
+
+            <section class="tabbed-views" role="region" aria-label="Telemetry Tabs">
+                <div class="tab-bar" role="tablist">
+                    <button role="tab" aria-selected="true" id="tab-nodes" aria-controls="panel-nodes">Cluster Nodes (12)</button>
+                    <button role="tab" aria-selected="false" id="tab-pods" aria-controls="panel-pods">Active Pods (184)</button>
+                    <button role="tab" aria-selected="false" id="tab-events" aria-controls="panel-events">Kube Audit Events</button>
+                </div>
+
+                <div id="panel-nodes" role="tabpanel" aria-labelledby="tab-nodes">
+                    <table class="grid-table" role="grid">
+                        <thead>
+                            <tr>
+                                <th>Node ID</th>
+                                <th>Zone</th>
+                                <th>CPU Cores</th>
+                                <th>Memory Allocation</th>
+                                <th>Kubelet Status</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td>node-us-east-01</td>
+                                <td>us-east-1a</td>
+                                <td>64</td>
+                                <td>192 / 256 GB (75%)</td>
+                                <td><span class="badge ready">Ready</span></td>
+                            </tr>
+                            <tr>
+                                <td>node-us-east-02</td>
+                                <td>us-east-1b</td>
+                                <td>64</td>
+                                <td>144 / 256 GB (56%)</td>
+                                <td><span class="badge ready">Ready</span></td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <!-- Modal Dialog (initially closed in DOM) -->
+            <dialog id="deploy-modal" aria-labelledby="modal-title">
+                <h3 id="modal-title">Deploy Containerized Workload</h3>
+                <form id="deploy-form" method="dialog">
+                    <label for="image-tag">Container Image Registry URI</label>
+                    <input type="text" id="image-tag" name="image" placeholder="ghcr.io/org/service:v1.2" />
+                    <button type="submit" value="confirm">Deploy to Cluster</button>
+                    <button type="button" value="cancel" id="btn-close-modal">Cancel</button>
+                </form>
+            </dialog>
+        </main>
+    </div>
+
+    <!-- SPA Runtime Scripts & APIs -->
+    <script src="/bundles/vendor.react.min.js"></script>
+    <script src="/bundles/app.main.js"></script>
+</body>
+</html>
+

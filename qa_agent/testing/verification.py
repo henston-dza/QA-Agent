@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import sqlite3
-from urllib.parse import urlparse
+from contextlib import closing
+from pathlib import Path
 
 from qa_agent.core.models import DatabaseVerification, Evidence, Finding, RunRequest, Severity
 
@@ -20,8 +21,9 @@ def verify_database(request: RunRequest) -> list[Finding]:
             findings.append(_finding(index, "Database verification not configured", "Provide an authorised SQLite connection URL; PostgreSQL requires the optional driver."))
             continue
         try:
-            path = url.removeprefix("sqlite:///")
-            with sqlite3.connect(path) as connection:
+            # Opened for reading only. Otherwise a missing file would be created, and only the first word of the query is known.
+            database = Path(url.removeprefix("sqlite:///")).resolve().as_uri()
+            with closing(sqlite3.connect(f"{database}?mode=ro", uri=True)) as connection:
                 row = connection.execute(query).fetchone()
             actual = "" if row is None else str(row[0])
             if check.expected_value and actual != check.expected_value:

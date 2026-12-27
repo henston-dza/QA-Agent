@@ -1,16 +1,27 @@
 """Bounded browser discovery with telemetry, dark-mode, parallel execution, and locator fallbacks."""
 from __future__ import annotations
 
+import logging
 import random
 import re
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
+import time
 from typing import Protocol
 from urllib.parse import urldefrag, urljoin
 
+from qa_agent.browsering.page_analyzer import wait_until_settled
+from qa_agent.browsering.permitted_controls import PermittedControls
+from qa_agent.browsering.recordings import clean_recording
+from qa_agent.browsering.screenshots import take_screenshot
+from qa_agent.browsering.sessions import open_guarded, start_browser
 from qa_agent.core.models import PageSnapshot, RunRequest
-from qa_agent.logic.safety import canonical_url, same_origin
+from qa_agent.core.redaction import traceback_for_log
+from qa_agent.logic.element_semantics import is_prohibited_url
+from qa_agent.logic.network_guard import SIGN_IN, WorkflowNetworkInterceptor, authorized, was_given_up
+from qa_agent.logic.safety import canonical_url, is_excluded_path, same_origin
 from qa_agent.logic.self_healing import LocatorHealer, LocatorHint
 from qa_agent.testing.performance import (
     extract_resource_metrics,
@@ -19,6 +30,9 @@ from qa_agent.testing.performance import (
     get_tti,
     start_cpu_measurement,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class BrowserUnavailable(RuntimeError):
@@ -51,7 +65,7 @@ _INIT_SCRIPT = (
 # ---------------------------------------------------------------------------
 # DOM evaluation expression — returns one large object per page visit
 # ---------------------------------------------------------------------------
-_DOM_EVAL = """() => {
+_DOM_EVAL = r"""() => {
     const _escape = id => { try { return CSS.escape(id); } catch(e){ return id; } };
     return {
         title: document.title,
@@ -116,16 +130,177 @@ _DOM_EVAL = """() => {
                 }
             }
             return overlaps;
+        })(),
+        contextFlags: (function() {
+            const flags = [];
+            try {
+                if (document.querySelector('mat-dialog-container, .mat-dialog-container, [role="dialog"], dialog[open], .modal.show, .modal-open')) {
+                    flags.push('dialog_open');
+                }
+                if (document.querySelector('.cc-window, .cookie-banner, .mat-snack-bar-container, [aria-label*="cookie" i]')) {
+                    flags.push('banner_present');
+                }
+                const searchEl = document.querySelector('input[type="search"], #searchQuery, mat-search-bar, input[placeholder*="search" i]');
+                if (searchEl && (searchEl.value || document.activeElement === searchEl)) {
+                    flags.push('search_active');
+                }
+                const cartBadge = document.querySelector('.warn-notification, [aria-label*="cart" i] .badge, .cart-counter, mat-badge');
+                if (cartBadge && cartBadge.innerText && cartBadge.innerText.trim() !== '0') {
+                    flags.push('cart_non_empty');
+                }
+            } catch(e) {}
+            return flags;
+        })(),
+        interactiveElements: (function() {
+            const items = [];
+            const seen = new Set();
+            const elements = [...document.querySelectorAll('button, a[href], input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], mat-card, .mat-card')];
+            for (const el of elements) {
+                if (items.length >= 100) break;
+                const type = (el.getAttribute('type') || '').toLowerCase();
+                if (type === 'password') continue;
+                const tag = el.tagName.toLowerCase();
+                const id = el.id ? '#' + el.id : '';
+                const cleanId = el.id || '';
+                const name = el.getAttribute('name') || '';
+                const ariaLabel = (el.getAttribute('aria-label') || '').trim();
+                const placeholder = (el.getAttribute('placeholder') || '').trim();
+                const role = el.getAttribute('role') || '';
+                const text = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+                const routerLink = el.getAttribute('routerlink') || el.getAttribute('ng-reflect-router-link') || '';
+                const href = (el.getAttribute('href') || '').trim();
+                const testId = el.getAttribute('data-testid') || el.getAttribute('data-test') || el.getAttribute('data-cy') || el.getAttribute('data-qa') || '';
+                const dataIcon = el.getAttribute('data-icon') || '';
+
+                const attributes = {};
+                if (routerLink) { attributes['routerlink'] = routerLink; attributes['router_link'] = routerLink; }
+                if (testId) { attributes['data-testid'] = testId; attributes['data_testid'] = testId; }
+                if (ariaLabel) { attributes['aria-label'] = ariaLabel; attributes['aria_label'] = ariaLabel; }
+                if (role) { attributes['role'] = role; }
+                if (name) { attributes['name'] = name; }
+                if (cleanId) { attributes['id'] = cleanId; }
+                if (type) { attributes['type'] = type; }
+                if (href) { attributes['href'] = href; }
+                if (placeholder) { attributes['placeholder'] = placeholder; }
+                if (dataIcon) { attributes['data-icon'] = dataIcon; }
+
+                let sel = '';
+                if (cleanId) {
+                    sel = '#' + cleanId;
+                } else if (testId) {
+                    sel = `${tag}[data-testid='${testId}']`;
+                } else if (name) {
+                    sel = `${tag}[name='${name}']`;
+                } else if (routerLink) {
+                    sel = `${tag}[routerlink='${routerLink}']`;
+                } else if (ariaLabel) {
+                    sel = `${tag}[aria-label*='${ariaLabel.slice(0, 25)}' i]`;
+                } else if (href && (href.startsWith('#') || href.startsWith('/'))) {
+                    sel = `${tag}[href='${href}']`;
+                } else if (role && text && text.length > 2 && text.length < 25) {
+                    sel = `${tag}[role='${role}']`;
+                }
+
+                const key = `${tag}|${cleanId}|${name}|${ariaLabel}|${routerLink}|${testId}|${text.slice(0, 30)}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                items.push({
+                    tag,
+                    selector: sel,
+                    id: cleanId,
+                    name,
+                    role,
+                    aria_label: ariaLabel,
+                    placeholder,
+                    text: text.slice(0, 40),
+                    router_link: routerLink,
+                    routerlink: routerLink,
+                    data_testid: testId,
+                    attributes,
+                    href: href.startsWith('#') || href.startsWith('/') ? href : '',
+                    disabled: el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true'
+                });
+            }
+            return items;
         })()
     };
 }"""
 
 
+def _wait_for_page_readiness(page: Any, max_wait_ms: int = 1500) -> None:
+    """Bounded, configurable DOM-readiness strategy.
+
+    - Waits for document load state with a short bounded timeout.
+    - Safely dismisses non-consequential overlays and welcome modals (e.g. Juice Shop dialogs).
+    - Checks for dynamic SPA DOM stabilization without requiring networkidle unconditionally.
+    - Gracefully handles pages with 0 interactive elements.
+    """
+    try:
+        page.wait_for_load_state("load", timeout=min(800, max_wait_ms))
+    except Exception:
+        pass
+
+    # Safe overlay dismissal: strictly limited to non-consequential informational modals and cookie notices
+    safe_dismiss_selectors = [
+        "button[aria-label='Close Welcome Banner']",
+        "button[aria-label*='Close Welcome Banner' i]",
+        "app-welcome-banner button[aria-label*='Close' i]",
+        "button.close-dialog",
+        "a[aria-label='dismiss cookie message']",
+        "button[aria-label='dismiss cookie message']",
+        "a.cc-btn.cc-dismiss",
+        "button.cc-btn",
+        "button:has-text('Me want it!')",
+        "button:has-text('Got it')",
+    ]
+
+    dismissed = False
+    for sel in safe_dismiss_selectors:
+        try:
+            loc = page.locator(sel)
+            if loc.count() > 0:
+                vis = loc.locator("visible=true")
+                target = vis.first if vis.count() > 0 else loc.first
+                if target.is_visible(timeout=100):
+                    target.click(timeout=500)
+                    dismissed = True
+        except Exception:
+            pass
+
+    if dismissed:
+        try:
+            page.wait_for_timeout(250)
+        except Exception:
+            pass
+
+    # Stability polling: wait up to max_wait_ms for interactive elements to appear and stabilize
+    start_t = time.perf_counter()
+    last_count = -1
+    while (time.perf_counter() - start_t) * 1000 < max_wait_ms:
+        try:
+            count = page.evaluate("""() => {
+                return document.querySelectorAll('button, a[href], input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], mat-card, .mat-card').length;
+            }""")
+            if count > 0 and count == last_count:
+                break
+            last_count = count
+            page.wait_for_timeout(100)
+        except Exception:
+            break
+
 
 class PlaywrightBrowser:
     """Bounded browser discovery with telemetry, recording, and locator fallbacks."""
 
+    pages_explored = 0
+
+    @staticmethod
+    def should_stop(url: str, explored: int) -> bool:
+        """Asked before each page, with the number of pages explored so far. Replace it to follow or to end the exploration."""
+        return False
+
     def explore(self, request: RunRequest, evidence_dir: Path) -> list[PageSnapshot]:
+        self.pages_explored = 0
         try:
             try:
                 from playwright.sync_api import sync_playwright as _check  # noqa: F401
@@ -191,7 +366,7 @@ class PlaywrightBrowser:
             if browser_type is None:
                 return [], []
             try:
-                browser = browser_type.launch(headless=request.headless)
+                browser = start_browser(browser_type, request.url, request.headless)
             except Exception:
                 return [], []
             ctx_opts: dict = {}
@@ -206,15 +381,16 @@ class PlaywrightBrowser:
             if request.capture_video:
                 ctx_opts["record_video_dir"] = str(evidence_dir / "videos")
 
-            ctx = browser.new_context(**ctx_opts)
-            page = ctx.new_page()
-            page.on("dialog", lambda d: d.dismiss())
+            # Every page of this context, pop-ups included, stays on the tested website and away from internal networks.
+            session = open_guarded(browser, request, ctx_opts, allow_passive=False)
+            ctx, page, guard = session.context, session.page, session.guard
 
             console_errors: list[str] = []
             failed_requests: list[str] = []
             observed_apis: set[str] = set()
-            page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
-            page.on("requestfailed", lambda r: failed_requests.append(f"{r.url}: {r.failure or 'failed'}"))
+            # What the guard refused is not a fault of the website.
+            page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" and not guard.explains(m.text) else None)
+            page.on("requestfailed", lambda r: None if guard.explains(r.failure or "") or was_given_up(r.failure or "") or r.url in guard.refused else failed_requests.append(f"{r.url}: {r.failure or 'failed'}"))
             page.on(
                 "response",
                 lambda r: observed_apis.add(r.url)
@@ -231,13 +407,13 @@ class PlaywrightBrowser:
                 )
             except BrowserUnavailable:
                 return [], []
-            except Exception as e:
-                import traceback
-                print(f"Exception in _run_browser: {e}")
-                traceback.print_exc()
+            except Exception as exc:
+                logger.warning("The exploration with %s was given up:\n%s", browser_name, traceback_for_log(exc, request.secrets()))
                 return [], []
             finally:
                 ctx.close()
+                if request.capture_har:
+                    clean_recording(Path(ctx_opts["record_har_path"]), request.secrets())
                 # Playwright finalises recordings when the context closes. Capture the
                 # persisted path after close so reports never point at incomplete video.
                 if request.capture_video:
@@ -271,12 +447,9 @@ class PlaywrightBrowser:
             bt = getattr(playwright, browser_name, None)
             if bt is None:
                 return
-            browser = bt.launch(headless=request.headless)
-            dark_ctx = browser.new_context(
-                viewport={"width": 1440, "height": 900},
-                color_scheme="dark",
-            )
-            dark_page = dark_ctx.new_page()
+            browser = start_browser(bt, request.url, request.headless)
+            dark = open_guarded(browser, request, {"viewport": {"width": 1440, "height": 900}, "color_scheme": "dark"}, allow_passive=False)
+            dark_ctx, dark_page = dark.context, dark.page
             for idx, snap in enumerate(snaps, start=1):
                 try:
                     dark_page.goto(snap.url, wait_until="domcontentloaded", timeout=10000)
@@ -312,12 +485,16 @@ class PlaywrightBrowser:
                 page, request.credentials.password_selector, request.credentials.password,
                 ['input[type="password"]'],
             )
-            self._submit_login_form(page, password_locator, request.credentials.submit_selector)
-            try:
-                page.wait_for_load_state("networkidle", timeout=5000)
-            except Exception:
-                pass
-            page.wait_for_load_state("domcontentloaded", timeout=10000)
+            with authorized(page, SIGN_IN):
+                self._submit_login_form(page, password_locator, request.credentials.submit_selector)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=5000)
+                except Exception:
+                    pass
+                page.wait_for_load_state("domcontentloaded", timeout=10000)
+                # A page that signs in by script was idle before the click already. Leaving it now would cancel the sign-in.
+                guard = WorkflowNetworkInterceptor.attached_to(page)
+                wait_until_settled(page, 6000, pending=guard.pending_data_requests if guard else None)
         except Exception:
             # A site may have a multi-step or SSO login that cannot be inferred safely.
             # Continue the permitted crawl rather than labelling valid credentials as a browser failure.
@@ -329,7 +506,21 @@ class PlaywrightBrowser:
             selector,
             name="username" if "user" in selector or "email" in selector else "password",
         )
-        locator = LocatorHealer().locate(page, hint)
+        # Ensure a healing events list exists on the page so callers can collect them
+        try:
+            if not hasattr(page, "_healing_events"):
+                page._healing_events = []
+        except Exception:
+            pass
+
+        def _on_heal(evt: dict) -> None:
+            try:
+                evt.setdefault("page", getattr(page, "url", ""))
+                page._healing_events.append(evt)
+            except Exception:
+                pass
+
+        locator = LocatorHealer().locate(page, hint, on_heal=_on_heal)
         if locator:
             locator.fill(value)
             return locator
@@ -394,12 +585,18 @@ class PlaywrightBrowser:
             for path in request.security_probe_paths:
                 queue.append((urljoin(request.url, path), request.url, 0))
         snapshots: list[PageSnapshot] = []
+        controls = PermittedControls(request.url)
 
         while queue and len(snapshots) < request.max_pages:
             url, parent_url, depth = queue.popleft()
-            url = canonical_url(urldefrag(url).url)
+            url = canonical_url(url)
             if url in visited or not same_origin(url, request.url):
                 continue
+            # A link that signs out, cancels or deletes acts when it is opened. The tester may exclude more.
+            if parent_url and (is_prohibited_url(url) or is_excluded_path(url, request.excluded_paths)):
+                continue
+            if self.should_stop(url, self.pages_explored):
+                break
             visited.add(url)
             if parent_url:
                 parent_url = canonical_url(parent_url)
@@ -407,8 +604,21 @@ class PlaywrightBrowser:
                     flow_graph.append([parent_url, url])
 
             cpu_proc = start_cpu_measurement()
-            response = page.goto(url, wait_until="domcontentloaded")
-            page.wait_for_timeout(150)
+            try:
+                response = page.goto(url, wait_until="domcontentloaded")
+                _wait_for_page_readiness(page)
+            except Exception as nav_err:
+                finish_cpu_measurement(cpu_proc)
+                if not snapshots:
+                    snapshots.append(PageSnapshot(
+                        url=url,
+                        title=f"Navigation Error: {nav_err}",
+                        status=0,
+                        browser=browser_name,
+                        metrics={},
+                    ))
+                    break
+                continue
             cpu_pct = finish_cpu_measurement(cpu_proc)
 
             # Security: directory listing / sensitive file probe
@@ -452,7 +662,7 @@ class PlaywrightBrowser:
 
             page_idx = len(snapshots) + 1
             screenshot = evidence_dir / f"{browser_name}-page-{page_idx}.png"
-            page.screenshot(path=str(screenshot), full_page=True)
+            take_screenshot(page, screenshot, full_page=True)
 
             # ── Accessibility-highlighted screenshot ──────────────────────────
             # Outline unlabelled inputs and missing-alt images with a visible
@@ -542,13 +752,28 @@ class PlaywrightBrowser:
                 dom.get("formsDetail", []),
                 a11y_screenshot,  # accessibility_screenshot
             )
+            if not hasattr(page, "_healing_events"):
+                page._healing_events = []
+            if not hasattr(page, "_action_history"):
+                page._action_history = []
+            snap.healing_events = list(getattr(page, "_healing_events", []) or [])
+            snap.action_history = list(getattr(page, "_action_history", []) or [])
+            snap.interactive_elements = list(dom.get("interactiveElements", []) or [])
+            snap.context_flags = list(dom.get("contextFlags", []) or [])
+            snap.auth_status = "anonymous"
             snapshots.append(snap)
+            self.pages_explored += 1
 
             old_err = len(console_errors)
             old_fail = len(failed_requests)
 
             # Determine if this is the login page
             is_login_page = url == canonical_url(request.url)
+
+            # Prevent active security probing and crawling on off-origin pages (e.g. external redirects)
+            is_off_origin = not same_origin(page.url, request.url)
+            if is_off_origin:
+                continue
 
             should_skip = self._should_skip_page(
                 page,
@@ -568,11 +793,39 @@ class PlaywrightBrowser:
 
             # Exploratory: negative / boundary inputs
             if request.allow_mutations and not is_login_page:
-                self._negative_input_test(page)
+                try:
+                    if not hasattr(page, "_action_history"):
+                        page._action_history = []
+
+                    def _neg_decision(evt: dict):
+                        try:
+                            page._action_history.append(evt)
+                            snap.action_history.append(evt)
+                        except Exception:
+                            pass
+
+                    self._negative_input_test(page, on_decision=_neg_decision)
+                except Exception:
+                    pass
 
             # Exploratory: mutation (button clicks)
             if request.allow_mutations and not is_login_page:
-                self._mutation_test(page)
+                try:
+                    if not hasattr(page, "_action_history"):
+                        page._action_history = []
+
+                    def _mut_decision(evt: dict):
+                        try:
+                            page._action_history.append(evt)
+                            snap.action_history.append(evt)
+                        except Exception:
+                            pass
+
+                    if self._mutation_test(page, on_decision=_mut_decision, controls=controls):
+                        # Reloading the answer to a form would send the form again.
+                        page.goto(url, wait_until="domcontentloaded")
+                except Exception:
+                    pass
 
             # Exploratory: back/forward, reload, new tab
             if random.random() < 0.25:
@@ -592,6 +845,9 @@ class PlaywrightBrowser:
             if random.random() < 0.15:
                 try:
                     tab = page.context.new_page()
+                    guard = WorkflowNetworkInterceptor.attached_to(page)
+                    if guard is not None:
+                        guard.attach(tab)
                     tab.goto(url, wait_until="domcontentloaded")
                     tab.wait_for_timeout(100)
                     tab.close()
@@ -699,42 +955,69 @@ class PlaywrightBrowser:
                     continue
 
                 # ── SQL Injection ────────────────────────────────────────────
+                baseline_content = page.content().lower()
                 sqli = "' OR '1'='1"
                 inp.fill(sqli)
                 page.wait_for_timeout(150)
                 content = page.content().lower()
+                matched_sig = None
                 for sig in [
-                    "sql syntax", "mysql_fetch", "sqlite3",
-                    "postgresql query failed", "ora-00933",
-                    "unclosed quotation mark", "sql server",
+                    "you have an error in your sql syntax",
+                    "mysql_fetch",
+                    "syntax error at or near",
+                    "sqlite3.operationalerror",
+                    "unclosed quotation mark",
+                    "ora-00933",
+                    "microsoft sql native client error",
+                    "postgresql query failed",
+                    "pg_query",
+                    "unrecognized token:",
                 ]:
-                    if sig in content:
-                        console_errors.append(
-                            f"SECURITY_VULN_SQLI: SQL Injection on input with payload "
-                            f"'{sqli}'. Matched DB error signature: {sig}"
-                        )
-                        # Highlight the vulnerable input and screenshot it
-                        if evidence_dir:
+                    if sig in content and sig not in baseline_content:
+                        matched_sig = sig
+                        break
+                if matched_sig:
+                    console_errors.append(
+                        f"SECURITY_VULN_SQLI: SQL Injection on input with payload "
+                        f"'{sqli}'. Matched DB error signature: {matched_sig}"
+                    )
+                    # Highlight the vulnerable input and screenshot it
+                    if evidence_dir:
+                        try:
+                            page.evaluate(
+                                "el => { el.style.outline='4px solid red';"
+                                " el.style.boxShadow='0 0 8px red'; }",
+                                inp.element_handle(),
+                            )
+                            ss_path = str(
+                                evidence_dir
+                                / f"{browser_name}-sqli-input{i}-page{page_idx}.png"
+                            )
+                            page.screenshot(path=ss_path, full_page=True)
+                            captured.append(ss_path)
+                            # record decision event for probe hit
                             try:
-                                page.evaluate(
-                                    "el => { el.style.outline='4px solid red';"
-                                    " el.style.boxShadow='0 0 8px red'; }",
-                                    inp.element_handle(),
-                                )
-                                ss_path = str(
-                                    evidence_dir
-                                    / f"{browser_name}-sqli-input{i}-page{page_idx}.png"
-                                )
-                                page.screenshot(path=ss_path, full_page=True)
-                                captured.append(ss_path)
-                                # Remove highlight
-                                page.evaluate(
-                                    "el => { el.style.outline=''; el.style.boxShadow=''; }",
-                                    inp.element_handle(),
-                                )
+                                if hasattr(page, "_healing_events") and page._healing_events is not None:
+                                    page._healing_events.append({
+                                        "action": "security_probe_sqli",
+                                        "page": url,
+                                        "target": inp.get_attribute("name") if hasattr(inp, 'get_attribute') else '',
+                                        "reason": "Active SQLi probe matched DB error signature",
+                                        "confidence": 0.8,
+                                        "risk": "high",
+                                        "result": matched_sig,
+                                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                                    })
                             except Exception:
                                 pass
-                        break
+                            # Remove highlight
+                            page.evaluate(
+                                "el => { el.style.outline=''; el.style.boxShadow=''; }",
+                                inp.element_handle(),
+                            )
+                        except Exception:
+                            pass
+                    break
 
                 # ── XSS ─────────────────────────────────────────────────────
                 xss = "<script>console.warn('QA_XSS')</script>"
@@ -758,6 +1041,21 @@ class PlaywrightBrowser:
                             )
                             page.screenshot(path=ss_path, full_page=True)
                             captured.append(ss_path)
+                            # record decision event for probe hit
+                            try:
+                                if hasattr(page, "_healing_events") and page._healing_events is not None:
+                                    page._healing_events.append({
+                                        "action": "security_probe_xss",
+                                        "page": url,
+                                        "target": inp.get_attribute("name") if hasattr(inp, 'get_attribute') else '',
+                                        "reason": "Active XSS probe reflected payload",
+                                        "confidence": 0.8,
+                                        "risk": "high",
+                                        "result": "reflected",
+                                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                                    })
+                            except Exception:
+                                pass
                             page.evaluate(
                                 "el => { el.style.outline=''; el.style.boxShadow=''; }",
                                 inp.element_handle(),
@@ -768,8 +1066,10 @@ class PlaywrightBrowser:
             pass
         return captured
 
+
+
     @staticmethod
-    def _negative_input_test(page) -> None:
+    def _negative_input_test(page, on_decision=None) -> None:
         try:
             inputs = page.locator('input:not([type="hidden"]), textarea, select')
             for i in range(min(inputs.count(), 5)):
@@ -777,26 +1077,64 @@ class PlaywrightBrowser:
                 if not (inp.is_visible() and inp.is_enabled()):
                     continue
                 t = inp.get_attribute("type") or "text"
+                val = None
                 if t in ("number", "range"):
-                    inp.fill("-99999")
+                    val = "-99999"
+                    inp.fill(val)
                 elif t == "email":
-                    inp.fill("invalid-email-address")
+                    val = "invalid-email-address"
+                    inp.fill(val)
                 else:
-                    inp.fill("A" * 1000)
+                    val = "A" * 1000
+                    inp.fill(val)
+                try:
+                    if on_decision:
+                        if not hasattr(page, "_action_history"):
+                            page._action_history = []
+                        evt = {
+                            "action": "negative_input",
+                            "page": getattr(page, 'url', ''),
+                            "target": inp.get_attribute('name') if hasattr(inp, 'get_attribute') else '',
+                            "reason": "boundary/negative input test",
+                            "confidence": 0.6,
+                            "risk": "medium",
+                            "result": val,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                        }
+                        page._action_history.append(evt)
+                        on_decision(evt)
+                except Exception:
+                    pass
         except Exception:
             pass
 
+
+
     @staticmethod
-    def _mutation_test(page) -> None:
-        try:
-            buttons = page.locator('button, [role="button"]')
-            for b in range(min(buttons.count(), 3)):
-                btn = buttons.nth(b)
-                if btn.is_visible() and btn.is_enabled():
-                    btn.click(timeout=1000)
-                    page.wait_for_timeout(100)
-        except Exception:
-            pass
+    def _mutation_test(page, on_decision=None, controls: PermittedControls | None = None) -> int:
+        """Press up to three buttons whose effect is not known. Returns how many were pressed."""
+        pressed = 0
+
+        def decided(target: str, reason: str, confidence: float, result: str) -> None:
+            if on_decision:
+                on_decision({
+                    "action": "click", "page": getattr(page, "url", ""), "target": target, "reason": reason,
+                    "confidence": confidence, "risk": "low", "result": result, "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+
+        controls = controls or PermittedControls(page.url)
+        found = controls.buttons(page)
+        for name, reason in found.left_out:
+            decided(name, f"not pressed: {reason}", 1.0, "skipped")
+        for name, button in found.permitted[:3]:
+            try:
+                button.click(timeout=1000)
+                pressed += 1
+                page.wait_for_timeout(100)
+                decided(name, "exploratory click", 0.7, "clicked")
+            except Exception:
+                decided(name, "exploratory click", 0.2, "failed")
+        return pressed
 
     # ------------------------------------------------------------------
     # Utilities
